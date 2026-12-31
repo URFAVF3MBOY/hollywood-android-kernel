@@ -1,0 +1,401 @@
+diff --git a/msm/dsi/dsi_drm.c b/msm/dsi/dsi_drm.c
+index e892aae..41c6c05 100644
+--- a/msm/dsi/dsi_drm.c
++++ b/msm/dsi/dsi_drm.c
+@@ -7,6 +7,7 @@
+ 
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_atomic.h>
++#include <drm/drm_atomic_state_helper.h>
+ #include <drm/drm_edid.h>
+ #include <linux/version.h>
+ 
+@@ -208,7 +209,8 @@ static int dsi_bridge_attach(struct drm_bridge *bridge,
+ 
+ }
+ 
+-static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
++static void dsi_bridge_pre_enable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+@@ -297,7 +299,8 @@ static void dsi_bridge_pre_enable(struct drm_bridge *bridge)
+ 									rc);
+ }
+ 
+-static void dsi_bridge_enable(struct drm_bridge *bridge)
++static void dsi_bridge_enable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_bridge *c_bridge = to_dsi_bridge(bridge);
+@@ -334,7 +337,8 @@ static void dsi_bridge_enable(struct drm_bridge *bridge)
+ 	}
+ }
+ 
+-static void dsi_bridge_disable(struct drm_bridge *bridge)
++static void dsi_bridge_disable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_display *display;
+@@ -388,7 +392,8 @@ static void dsi_bridge_disable(struct drm_bridge *bridge)
+ 
+ }
+ 
+-static void dsi_bridge_post_disable(struct drm_bridge *bridge)
++static void dsi_bridge_post_disable(struct drm_bridge *bridge,
++		struct drm_atomic_state *state)
+ {
+ 	int rc = 0;
+ 	struct dsi_display *display;
+@@ -834,11 +839,14 @@ int dsi_conn_get_mode_info(struct drm_connector *connector,
+ static const struct drm_bridge_funcs dsi_bridge_ops = {
+ 	.attach       = dsi_bridge_attach,
+ 	.mode_fixup   = dsi_bridge_mode_fixup,
+-	.pre_enable   = dsi_bridge_pre_enable,
+-	.enable       = dsi_bridge_enable,
+-	.disable      = dsi_bridge_disable,
+-	.post_disable = dsi_bridge_post_disable,
++	.atomic_pre_enable = dsi_bridge_pre_enable,
++	.atomic_enable = dsi_bridge_enable,
++	.atomic_disable = dsi_bridge_disable,
++	.atomic_post_disable = dsi_bridge_post_disable,
+ 	.mode_set     = dsi_bridge_mode_set,
++	.atomic_create_state = drm_atomic_helper_bridge_create_state,
++	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+ };
+ 
+ int dsi_conn_get_qsync_min_fps(struct drm_connector_state *conn_state)
+@@ -1641,6 +1649,7 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
+ 	}
+ #endif
+ 	bridge->display = display;
++	drm_bridge_add(&bridge->base);
+ 
+ 	rc = drm_bridge_attach(encoder, &bridge->base, NULL,
+ 				DRM_BRIDGE_ATTACH_NO_CONNECTOR);
+@@ -1652,6 +1661,7 @@ struct dsi_bridge *dsi_drm_bridge_init(struct dsi_display *display,
+ 	return bridge;
+ 
+ error_free_bridge:
++	drm_bridge_remove(&bridge->base);
+ #if (KERNEL_VERSION(6, 16, 0) > LINUX_VERSION_CODE)
+ 	kfree(bridge);
+ #endif
+@@ -1661,6 +1671,7 @@ error:
+ 
+ void dsi_drm_bridge_cleanup(struct dsi_bridge *bridge)
+ {
++	drm_bridge_remove(&bridge->base);
+ #if (KERNEL_VERSION(6, 16, 0) > LINUX_VERSION_CODE)
+ 	kfree(bridge);
+ #endif
+diff --git a/msm/dsi/dsi_hwio.c b/msm/dsi/dsi_hwio.c
+new file mode 100644
+index 0000000..d0d3512
+--- /dev/null
++++ b/msm/dsi/dsi_hwio.c
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/types.h>
++#include <linux/of_device.h>
++#include <video/mipi_display.h>
++#include "msm_drv.h"
++#include "hfi_msm_drv.h"
++#include "msm_gem.h"
++#include "msm_mmu.h"
++#include "sde_kms.h"
++#include "hfi_kms.h"
++#include "hfi_utils.h"
++#include "dsi_drm.h"
++#include "dsi_display_hfi.h"
++#include "dsi_display.h"
++#include "dsi_hfi.h"
++
++void dsi_display_setup_ops(struct dsi_display *display)
++{
++	display->display_ops.display_prepare[MSM_DISP_OP_HWIO] = dsi_display_prepare;
++	display->display_ops.display_enable[MSM_DISP_OP_HWIO] = dsi_display_enable;
++	display->display_ops.post_enable[MSM_DISP_OP_HWIO] = dsi_display_post_enable;
++	display->display_ops.pre_disable[MSM_DISP_OP_HWIO] = dsi_display_pre_disable;
++	display->display_ops.display_disable[MSM_DISP_OP_HWIO] = dsi_display_disable;
++	display->display_ops.display_unprepare[MSM_DISP_OP_HWIO] = dsi_display_unprepare;
++}
++
++int hfi_msm_drv_init(struct drm_device *dev)
++{
++	return 0;
++}
++
++int hfi_msm_drv_hfi_init(struct msm_drm_private *priv, bool in_trusted_vm)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_kms_reg_client(struct drm_device *dev)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_kms_get_catalog_data(struct hfi_kms *hfi_kms)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_kms_send_trace_cfg(struct hfi_kms *hfi_kms, u32 enable)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_kms_set_reg_dma_buffer(struct hfi_kms *hfi_kms, struct sde_reg_dma_buffer *buffer)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_util_u32_prop_helper_add_prop(struct hfi_util_u32_prop_helper *prop_helper,
++		u32 prop_id, enum hfi_util_prop_type type, const void *prop_value, u32 sz)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_util_u32_prop_helper_add_prop_by_obj(struct hfi_util_u32_prop_helper *prop_helper,
++		u32 prop_id, u32 obj_id, enum hfi_util_prop_type type,
++		const void *prop_value, u32 sz)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_display_hfi_setup_hfi(struct dsi_display *display, struct hfi_adapter_t *hfi_host)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_hfi_panel_init(struct dsi_display *display, struct dsi_panel *panel)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_hfi_host_transfer_sub(struct mipi_dsi_host *host, struct dsi_cmd_desc *cmd)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_hfi_tx_cmd_set(struct dsi_display *display, struct dsi_panel_cmd_set *cmd_set)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_hfi_send_dcs_cmd_set_replace_cmd(struct dsi_display *display, bool resp_req)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_hfi_add_dsi_cmd_remap(struct dsi_display *display,
++		u32 *cmd_remap_table, u32 table_size, bool resp_req)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_hfi_add_rt_custom_dcs_cmd(struct dsi_display *display,
++		enum dsi_cmd_set_type cmd_type, const u8 *data, u32 length,
++		enum dsi_cmd_set_state state)
++{
++	return -EOPNOTSUPP;
++}
++
++int dsi_hfi_exec_dcs_cmd_type(struct dsi_display *display, u32 cmd_type, bool resp_req)
++{
++	return -EOPNOTSUPP;
++}
++
++enum hfi_panel_esd_status_mode dsi_get_esd_status_mode_helper(enum esd_check_status_mode mode)
++{
++	return 0;
++}
++
++int hfi_kms_set_vm_state(struct drm_crtc *crtc, struct drm_crtc_state *crtc_state,
++	enum hfi_device_res_state vm_state)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_kms_get_uidle_status(struct hfi_kms *hfi_kms, bool *uidle_enabled, u32 *uidle_state)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_kms_set_uidle_disable(struct hfi_kms *hfi_kms, bool disable)
++{
++	return -EOPNOTSUPP;
++}
++
++int hfi_kms_set_uidle_perf_cnt(struct hfi_kms *hfi_kms, u32 val)
++{
++	return -EOPNOTSUPP;
++}
+diff --git a/msm/dsi/dsi_sim_bridge.c b/msm/dsi/dsi_sim_bridge.c
+index 4cec9aa..23d4a73 100644
+--- a/msm/dsi/dsi_sim_bridge.c
++++ b/msm/dsi/dsi_sim_bridge.c
+@@ -106,54 +106,10 @@ static void dsi_sim_bridge_mode_set(struct drm_bridge *bridge,
+ 		 drm_mode_vrefresh(adj_mode), adj_mode->clock);
+ }
+ 
+-static void dsi_sim_bridge_pre_enable(struct drm_bridge *bridge)
+-{
+-	if (!bridge) {
+-		DSI_ERR("invalid bridge pointer\n");
+-		return;
+-	}
+-
+-	DSI_DEBUG("DSI sim bridge pre enabled\n");
+-}
+-
+-static void dsi_sim_bridge_enable(struct drm_bridge *bridge)
+-{
+-	if (!bridge) {
+-		DSI_ERR("invalid bridge pointer\n");
+-		return;
+-	}
+-
+-	DSI_DEBUG("DSI sim bridge enabled\n");
+-}
+-
+-static void dsi_sim_bridge_disable(struct drm_bridge *bridge)
+-{
+-	if (!bridge) {
+-		DSI_ERR("invalid bridge pointer\n");
+-		return;
+-	}
+-
+-	DSI_DEBUG("DSI sim bridge disabled\n");
+-}
+-
+-static void dsi_sim_bridge_post_disable(struct drm_bridge *bridge)
+-{
+-	if (!bridge) {
+-		DSI_ERR("invalid bridge pointer\n");
+-		return;
+-	}
+-
+-	DSI_DEBUG("DSI sim bridge post disabled\n");
+-}
+-
+ static const struct drm_bridge_funcs dsi_sim_bridge_funcs = {
+ 	.attach = dsi_sim_bridge_attach,
+ 	.mode_fixup = dsi_sim_bridge_mode_fixup,
+ 	.mode_set = dsi_sim_bridge_mode_set,
+-	.pre_enable = dsi_sim_bridge_pre_enable,
+-	.enable = dsi_sim_bridge_enable,
+-	.disable = dsi_sim_bridge_disable,
+-	.post_disable = dsi_sim_bridge_post_disable,
+ };
+ 
+ #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
+diff --git a/msm/hfi/hfi_adapter.h b/msm/hfi/hfi_adapter.h
+index 08d9315..b0655ac 100644
+--- a/msm/hfi/hfi_adapter.h
++++ b/msm/hfi/hfi_adapter.h
+@@ -13,6 +13,8 @@
+ #include <linux/kthread.h>
+ #include <linux/spinlock.h>
+ #include <linux/scatterlist.h>
++#include "hfi_pack_unpack_common.h"
++#include "hfi_packet.h"
+ #if IS_ENABLED(CONFIG_MDSS_HFI_ADAPTER)
+ #include "hfi_pack_unpack_common.h"
+ #if IS_ENABLED(CONFIG_QTI_HFI_CORE)
+diff --git a/msm/msm_cooling_device.c b/msm/msm_cooling_device.c
+index c2cc26e..3c9a66b 100644
+--- a/msm/msm_cooling_device.c
++++ b/msm/msm_cooling_device.c
+@@ -78,7 +78,7 @@ struct sde_cdev *backlight_cdev_register(struct device *dev,
+ 	else
+ 		disp_cdev->cdev_sf = 1;
+ 
+-	disp_cdev->cdev = thermal_of_cooling_device_register(dev->of_node,
++	disp_cdev->cdev = thermal_of_cooling_device_register(dev->of_node, 0,
+ 				(char *)dev_name(&bd->dev), disp_cdev,
+ 				&sde_cdev_ops);
+ 	if (IS_ERR_OR_NULL(disp_cdev->cdev)) {
+diff --git a/msm/msm_smmu.c b/msm/msm_smmu.c
+index 9e95b41..bd15ea1 100644
+--- a/msm/msm_smmu.c
++++ b/msm/msm_smmu.c
+@@ -176,6 +176,9 @@ static int msm_smmu_one_to_one_unmap(struct msm_mmu *mmu,
+ 	if (!client || !client->domain)
+ 		return -ENODEV;
+ 
++	if (of_property_present(client->dev->of_node, "memory-region"))
++		return 0;
++
+ 	ret = iommu_unmap(client->domain, dest_address, size);
+ 	if (ret != size)
+ 		pr_err("smmu unmap failed\n");
+@@ -193,6 +196,9 @@ static int msm_smmu_one_to_one_map(struct msm_mmu *mmu, uint64_t iova,
+ 	if (!client || !client->domain)
+ 		return -ENODEV;
+ 
++	if (iommu_iova_to_phys(client->domain, iova) == dest_address)
++		return 0;
++
+ #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
+ 	ret = iommu_map(client->domain, iova, dest_address,
+ 			size, prot, GFP_ATOMIC);
+diff --git a/msm/sde/hfi/hfi_crtc.h b/msm/sde/hfi/hfi_crtc.h
+index 4facc97..205fd1a 100644
+--- a/msm/sde/hfi/hfi_crtc.h
++++ b/msm/sde/hfi/hfi_crtc.h
+@@ -78,13 +78,6 @@ struct hfi_hw_fence {
+ 	u32 h_synx;
+ };
+ 
+-/**
+- * hfi_crtc_set_pending_enc_mask - helper to set/reset the enc mask for caching
+- * @sde_crtc: Pointer to sde crtc struct
+- * @enc_mask: input encoder mask to cache
+- */
+-void hfi_crtc_set_pending_enc_mask(struct sde_crtc *sde_crtc, u32 enc_mask);
+-
+ #if IS_ENABLED(CONFIG_MDSS_HFI)
+ /**
+  * hfi_crtc_set_pending_enc_mask - helper to set/reset the enc mask for caching
+diff --git a/msm/sde/sde_core_irq.c b/msm/sde/sde_core_irq.c
+index d8cc172..5e6d600 100644
+--- a/msm/sde/sde_core_irq.c
++++ b/msm/sde/sde_core_irq.c
+@@ -599,7 +599,7 @@ int sde_core_irq_domain_add(struct sde_kms *sde_kms)
+ 
+ 	dev = sde_kms->dev->dev;
+ 
+-	domain = irq_domain_add_linear(dev->of_node, 32,
++	domain = irq_domain_create_linear(of_fwnode_handle(dev->of_node), 32,
+ 			&sde_core_irqdomain_ops, sde_kms);
+ 	if (!domain) {
+ 		pr_err("failed to add irq_domain\n");
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index 6969222..054ab6c 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -4934,7 +4934,7 @@ static struct dma_fence *_sde_plane_get_input_hw_fence(struct drm_plane *plane,
+ 
+ 			SDE_DEBUG("input hwfence ctx:%llu seqno:%llu f:0x%lx timeline:%s\n",
+ 				fence->context, fence->seqno, fence->flags,
+-				fence->ops->get_timeline_name(fence));
++				dma_fence_timeline_name(fence));
+ 		}
+ 
+ 		SDE_EVT32_VERBOSE(DRMID(plane), fence->flags);
+@@ -5055,7 +5055,7 @@ static void _crtc_check_hw_fence_is_waiting(struct drm_crtc *crtc, struct dma_fe
+ 			SDE_EVTLOG_L32(fence->seqno), fence->flags, SDE_EVTLOG_FUNC_CASE2);
+ 
+ 		SDE_DEBUG("waiting hw-fence name:%s ctx:0x%llx seq:0x%llx status:%d flags:0x%lx\n",
+-			fence->ops->get_driver_name(fence), fence->context, fence->seqno,
++			dma_fence_driver_name(fence), fence->context, fence->seqno,
+ 			dma_fence_get_status(fence), fence->flags);
+ 	}
+ }

@@ -1,0 +1,3 @@
+#ifndef _HW_LINUX_IPC_LOGGING_H
+#define _HW_LINUX_IPC_LOGGING_H
+#endif

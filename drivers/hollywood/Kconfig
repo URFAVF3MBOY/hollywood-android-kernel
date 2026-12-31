@@ -1,0 +1,15 @@
+config HOLLYWOOD
+	bool "Quest 2 drivers"
+	depends on THERMAL_OF && PWM && HWMON && POWER_SUPPLY
+	depends on DRM
+	select DRM_KMS_HELPER
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DP_HELPER
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_MIPI_DSI
+	select DRM_PANEL
+	select QCOM_MDT_LOADER
+	select SYNC_FILE
+	select REGMAP_MMIO
+	select RELAY
+	select VIDEOMODE_HELPERS

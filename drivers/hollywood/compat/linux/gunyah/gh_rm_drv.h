@@ -1,0 +1,3 @@
+#ifndef _HW_LINUX_GUNYAH_GH_RM_DRV_H
+#define _HW_LINUX_GUNYAH_GH_RM_DRV_H
+#endif

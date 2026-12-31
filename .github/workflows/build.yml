@@ -1,0 +1,107 @@
+name: build
+
+on:
+  push:
+    branches: [main, gpu]
+  workflow_dispatch:
+
+env:
+  COMMIT: af63e347589d2845d9db5a2775388cdc966b2a12
+  DISPLAY: 5ad8f3738552a667a3718e79155f746331a0aa76
+  KGSL: 7f4e7b2763c099d927ae41f8209fa054a7f6891c
+  CLO: https://git.codelinaro.org/clo/la/platform/vendor
+  DTB: sm8250-oculus-hollywood
+  LLVM_VER: 20
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-$LLVM_VER lld-$LLVM_VER llvm-$LLVM_VER bc bison flex libssl-dev libelf-dev libdw-dev dwarves cpio ccache kmod python3
+
+      - name: source
+        run: |
+          get() { mkdir -p $1; git -C $1 init -q; git -C $1 fetch -q --depth 1 $2 $3; git -C $1 checkout -q FETCH_HEAD; }
+          get linux https://android.googlesource.com/kernel/common $COMMIT &
+          get display $CLO/opensource/display-drivers.git $DISPLAY &
+          get kgsl $CLO/qcom/opensource/graphics-kernel.git $KGSL &
+          wait
+          git -C linux apply $PWD/patches/*.patch
+          cp -r drivers/hollywood linux/drivers/
+          D=linux/drivers/hollywood
+          for x in display kgsl; do
+            git -C $x apply $PWD/patches/$x/*.patch
+            mv $x $D/$x
+            rm -rf $D/$x/.git $D/$x/Kbuild $D/$x/Makefile
+            cp $D/gpu/$x.mk $D/$x/Makefile
+          done
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ env.COMMIT }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.COMMIT }}-
+
+      - name: config
+        run: |
+          Q=linux/arch/arm64/boot/dts/qcom
+          cp dts/* $Q/
+          sed -i "s/soc: soc@0 {/soc: soc {/" $Q/sm8250.dtsi
+          grep -q "soc: soc {" $Q/sm8250.dtsi
+          echo "dtb-\$(CONFIG_ARCH_QCOM) += $DTB.dtb" >> $Q/Makefile
+          cd linux
+          M="make O=../out ARCH=arm64 LLVM=-$LLVM_VER"
+          $M gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O ../out ../out/.config ../configs/hollywood.config
+          $M olddefconfig
+          bad=0
+          while read -r l; do
+            case $l in
+              CONFIG_*) grep -qxF "$l" ../out/.config || { echo "missing $l"; bad=1; } ;;
+              "# CONFIG_"*) o=${l#\# }; o=${o%% *}; ! grep -q "^$o=" ../out/.config || { echo "still on $o"; bad=1; } ;;
+            esac
+          done < ../configs/hollywood.config
+          exit $bad
+
+      - name: build
+        run: |
+          cd linux
+          M="make O=../out ARCH=arm64 LLVM=-$LLVM_VER -j$(nproc)"
+          $M qcom/$DTB.dtb || bad=1
+          $M CC="ccache clang-$LLVM_VER" -k prepare drivers/hollywood/ drivers/iio/adc/ drivers/thermal/ || bad=1
+          $M CC="ccache clang-$LLVM_VER" LD="ld.lld-$LLVM_VER --error-limit=0" Image
+          ccache -s
+          [ -z "$bad" ]
+
+      - uses: actions/cache/save@v4
+        if: ${{ always() }}
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ env.COMMIT }}-${{ github.run_id }}
+
+      - name: boot image
+        run: |
+          A=https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64
+          f=$(curl -fsSL $A/ | grep -o 'busybox-static-[0-9][^"]*\.apk' | head -n 1)
+          curl -fsSL -o bb.apk $A/$f
+          mkdir -p bb rd/bin
+          tar -xzf bb.apk -C bb
+          cp bb/bin/busybox.static rd/bin/busybox
+          install -m 755 ramdisk/init rd/init
+          (cd rd && find . | cpio -o -H newc --quiet | gzip -9) > rd.gz
+          B=out/arch/arm64/boot
+          mkdir result
+          python3 scripts/mkboot.py $B/Image rd.gz $B/dts/qcom/$DTB.dtb "rdinit=/init clk_ignore_unused pd_ignore_unused regulator_ignore_unused firmware_class.path=/vendor/firmware,/vendor/firmware_mnt/image panic=30 loglevel=7 printk.devkmsg=on console=tty0 fbcon=font:TER16x32 fbcon=rotate:3" result/boot.img
+          cp $B/Image $B/dts/qcom/$DTB.dtb result/
+          cp out/.config result/config
+          cd result && sha256sum * | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hollywood-android-kernel
+          path: result/

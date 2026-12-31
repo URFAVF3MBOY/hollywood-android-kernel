@@ -1,0 +1,23 @@
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index f2bed2d..a055dfd 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -253,4 +253,6 @@ source "drivers/cdx/Kconfig"
+ 
+ source "drivers/resctrl/Kconfig"
+ 
++source "drivers/hollywood/Kconfig"
++
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 0841ea8..f845822 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -195,6 +195,7 @@ obj-$(CONFIG_DRM_ACCEL)		+= accel/
+ obj-$(CONFIG_CDX_BUS)		+= cdx/
+ obj-$(CONFIG_DPLL)		+= dpll/
+ obj-y				+= resctrl/
++obj-y				+= hollywood/
+ 
+ obj-$(CONFIG_DIBS)		+= dibs/
+ obj-$(CONFIG_S390)		+= s390/

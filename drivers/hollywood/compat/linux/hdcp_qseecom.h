@@ -1,0 +1,3 @@
+#ifndef _HW_LINUX_HDCP_QSEECOM_H
+#define _HW_LINUX_HDCP_QSEECOM_H
+#endif

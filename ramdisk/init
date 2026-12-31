@@ -1,0 +1,61 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mkdir -p /proc /sys /dev /run
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /dev
+mdev -s
+for d in /dev/sd*; do
+  blockdev --setro $d
+done
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t configfs configfs /sys/kernel/config
+mount -t pstore pstore /sys/fs/pstore
+
+log() { echo "hollywood: $*" > /dev/kmsg; }
+log "up on $(uname -r)"
+
+( sleep 600; [ -e /run/stay ] || reboot -f ) &
+
+hot() {
+  for z in /sys/class/thermal/thermal_zone*/temp; do
+    t=$(cat $z 2> /dev/null)
+    [ "${t:-0}" -gt 85000 ] && return 0
+  done
+  return 1
+}
+( while sleep 5; do hot && { log "too hot"; reboot -f; }; done ) &
+
+n=0
+while [ $n -lt 100 ]; do
+  UDC=$(ls /sys/class/udc | head -n 1)
+  [ -n "$UDC" ] && break
+  sleep 0.2
+  n=$((n + 1))
+done
+
+G=/sys/kernel/config/usb_gadget/g1
+if [ -n "$UDC" ]; then
+  mkdir -p $G
+  cd $G
+  echo 0x1d6b > idVendor
+  echo 0x0104 > idProduct
+  mkdir -p strings/0x409 configs/c.1 functions/acm.usb0
+  echo hollywood > strings/0x409/product
+  echo hollywood > strings/0x409/serialnumber
+  ln -s functions/acm.usb0 configs/c.1/
+  echo "$UDC" > UDC
+  cd /
+  log "usb on $UDC"
+else
+  log "no usb"
+fi
+
+while true; do
+  [ -c /dev/ttyGS0 ] || mdev -s
+  [ -c /dev/ttyGS0 ] && setsid sh -c 'exec sh -i < /dev/ttyGS0 > /dev/ttyGS0 2>&1'
+  sleep 1
+done

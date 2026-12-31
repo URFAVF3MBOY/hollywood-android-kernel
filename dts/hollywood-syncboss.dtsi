@@ -1,0 +1,133 @@
+&apps_rsc {
+	regulators-1 {
+		vreg_l7c_3p0: ldo7 {
+			regulator-name = "vreg_l7c_3p0";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3000000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l8c_1p8: ldo8 {
+			regulator-name = "vreg_l8c_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&qup_spi19_cs {
+	drive-strength = <6>;
+	bias-disable;
+};
+
+&qup_spi19_data_clk {
+	drive-strength = <6>;
+	bias-disable;
+};
+
+&qupv3_id_2 {
+	status = "okay";
+};
+
+/delete-node/ &spi19;
+
+&soc {
+	spi19: spi@894000 {
+		compatible = "qcom,geni-spi";
+		reg = <0 0x00894000 0 0x4000>;
+		clock-names = "se";
+		clocks = <&gcc GCC_QUPV3_WRAP2_S5_CLK>;
+		interrupts = <GIC_SPI 587 IRQ_TYPE_LEVEL_HIGH>;
+		dmas = <&gpi_dma2 0 5 QCOM_GPI_SPI>,
+		       <&gpi_dma2 1 5 QCOM_GPI_SPI>;
+		dma-names = "tx", "rx";
+		power-domains = <&rpmhpd RPMHPD_CX>;
+		operating-points-v2 = <&qup_opp_table>;
+		interconnects = <&qup_virt MASTER_QUP_CORE_2 0 &qup_virt SLAVE_QUP_CORE_2 0>,
+				<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_QUP_2 0>,
+				<&aggre1_noc MASTER_QUP_2 0 &mc_virt SLAVE_EBI_CH0 0>;
+		interconnect-names = "qup-core",
+				     "qup-config",
+				     "qup-memory";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		qcom,wrapper = <&qupv3_id_2>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&qup_spi19_data_clk>, <&qup_spi19_cs>;
+
+		syncboss_nrf@0 {
+			compatible = "meta,syncboss-spi";
+			reg = <0>;
+			spi-max-frequency = <8000000>;
+			spi-cpol;
+			spi-cpha;
+
+			pinctrl-names = "default";
+			pinctrl-0 = <&syncboss_reset_default>, <&syncboss_wakeup>;
+
+			meta,syncboss-supply = <&vreg_s4a_1p8>;
+			meta,imu-supply = <&vreg_l7c_3p0>;
+			meta,mag-supply = <&vreg_l8c_1p8>;
+
+			reset-gpios = <&tlmm 5 GPIO_ACTIVE_HIGH>;
+			ready-gpios = <&tlmm 4 GPIO_ACTIVE_HIGH>;
+
+			meta,min-time-between-trans-ns = <500000>;
+			meta,syncboss-has-wake-reasons;
+
+			swd@0 {
+				compatible = "meta,swd", "meta,syncboss-consumer";
+			};
+
+			powerstate@0 {
+				compatible = "meta,syncboss-powerstate", "meta,syncboss-consumer";
+				meta,syncboss-has-prox;
+			};
+
+			miscfifo@0 {
+				compatible = "meta,syncboss-miscfifo", "meta,syncboss-consumer";
+			};
+
+			timesync@0 {
+				compatible = "meta,syncboss-timesync", "meta,syncboss-consumer";
+
+				pinctrl-names = "default", "active";
+				pinctrl-0 = <&syncboss_timesync_default>;
+				pinctrl-1 = <&syncboss_timesync_active>;
+
+				timesync-gpios = <&tlmm 7 GPIO_ACTIVE_HIGH>;
+			};
+		};
+	};
+};
+
+&tlmm {
+	syncboss_reset_default: syncboss-reset-default-state {
+		pins = "gpio5";
+		function = "gpio";
+		drive-strength = <6>;
+		output-low;
+	};
+
+	syncboss_timesync_active: syncboss-timesync-active-state {
+		pins = "gpio7";
+		function = "gpio";
+		drive-strength = <2>;
+		output-low;
+	};
+
+	syncboss_timesync_default: syncboss-timesync-default-state {
+		pins = "gpio7";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		input-enable;
+	};
+
+	syncboss_wakeup: syncboss-wakeup-state {
+		pins = "gpio4";
+		function = "gpio";
+		bias-pull-down;
+	};
+};

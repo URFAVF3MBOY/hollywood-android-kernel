@@ -1,0 +1,108 @@
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 0cb82ad..957e026 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -3134,6 +3134,29 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
+  *
+  * Return: 0 for success, non-zero in case of failure.
+  */
++static bool ufshcd_cmd_allowed(struct scsi_cmnd *cmd)
++{
++	switch (cmd->cmnd[0]) {
++	case TEST_UNIT_READY:
++	case REQUEST_SENSE:
++	case INQUIRY:
++	case MODE_SENSE:
++	case MODE_SENSE_10:
++	case START_STOP:
++	case READ_6:
++	case READ_10:
++	case READ_16:
++	case READ_CAPACITY:
++	case SYNCHRONIZE_CACHE:
++	case SERVICE_ACTION_IN_16:
++	case REPORT_LUNS:
++	case MAINTENANCE_IN:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 					       struct scsi_cmnd *cmd)
+ {
+@@ -3142,6 +3165,14 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+ 	int err = 0;
+ 	struct ufs_hw_queue *hwq = NULL;
+ 
++	if (!ufshcd_cmd_allowed(cmd)) {
++		dev_warn_ratelimited(hba->dev, "read only, blocked 0x%02x\n",
++				     cmd->cmnd[0]);
++		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
++		scsi_done(cmd);
++		goto out;
++	}
++
+ 	switch (hba->ufshcd_state) {
+ 	case UFSHCD_STATE_OPERATIONAL:
+ 		break;
+@@ -3535,6 +3566,10 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
+ 
+ 	BUG_ON(!hba);
+ 
++	if (opcode != UPIU_QUERY_OPCODE_READ_FLAG &&
++	    idn != QUERY_FLAG_IDN_FDEVICEINIT)
++		return 0;
++
+ 	ufshcd_dev_man_lock(hba);
+ 
+ 	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
+@@ -3610,6 +3645,9 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
+ 		return -EINVAL;
+ 	}
+ 
++	if (opcode != UPIU_QUERY_OPCODE_READ_ATTR)
++		return 0;
++
+ 	ufshcd_dev_man_lock(hba);
+ 
+ 	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
+@@ -3711,6 +3749,9 @@ int ufshcd_query_attr_qword(struct ufs_hba *hba, enum query_opcode opcode,
+ 		return -EINVAL;
+ 	}
+ 
++	if (opcode != UPIU_QUERY_OPCODE_READ_ATTR)
++		return 0;
++
+ 	ufshcd_dev_man_lock(hba);
+ 
+ 	ufshcd_init_query(hba, &request, &response, opcode, idn, index, sel);
+@@ -3766,6 +3807,9 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
+ 		return -EINVAL;
+ 	}
+ 
++	if (opcode != UPIU_QUERY_OPCODE_READ_DESC)
++		return -EROFS;
++
+ 	if (*buf_len < QUERY_DESC_MIN_SIZE || *buf_len > QUERY_DESC_MAX_SIZE) {
+ 		dev_err(hba->dev, "%s: descriptor buffer size (%d) is out of range\n",
+ 				__func__, *buf_len);
+@@ -7818,6 +7862,8 @@ int ufshcd_exec_raw_upiu_cmd(struct ufs_hba *hba,
+ 	enum utp_ocs ocs_value;
+ 	u8 tm_f = req_upiu->header.tm_function;
+ 
++	return -EROFS;
++
+ 	switch (msgcode) {
+ 	case UPIU_TRANSACTION_NOP_OUT:
+ 		cmd_type = DEV_CMD_TYPE_NOP;
+@@ -7888,6 +7934,8 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
+ 	u16 ehs_len;
+ 	int ehs = (hba->capabilities & MASK_EHSLUTRD_SUPPORTED) ? 2 : 0;
+ 
++	return -EROFS;
++
+ 	ufshcd_dev_man_lock(hba);
+ 
+ 	cmd = ufshcd_get_dev_mgmt_cmd(hba);

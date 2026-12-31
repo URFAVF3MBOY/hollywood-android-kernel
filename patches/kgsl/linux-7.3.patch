@@ -1,0 +1,542 @@
+diff --git a/adreno_a6xx_rpmh.c b/adreno_a6xx_rpmh.c
+index 3ee4bed..5d3995b 100644
+--- a/adreno_a6xx_rpmh.c
++++ b/adreno_a6xx_rpmh.c
+@@ -163,7 +163,7 @@ static int build_bw_table(struct adreno_device *adreno_dev)
+ 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+ 	struct rpmh_bw_votes *ddr, *cnoc = NULL;
+ 	u32 *cnoc_table;
+-	u32 count;
++	u32 count = 0;
+ 	int ret;
+ 
+ 	ddr = adreno_rpmh_build_bw_votes(adreno_ddr_bcms, ARRAY_SIZE(adreno_ddr_bcms),
+@@ -180,7 +180,8 @@ static int build_bw_table(struct adreno_device *adreno_dev)
+ 			ARRAY_SIZE(adreno_cnoc_bcms), cnoc_table, count, 0, 0,
+ 			adreno_dev->gmu_ab);
+ 
+-	kfree(cnoc_table);
++	if (!IS_ERR(cnoc_table))
++		kfree(cnoc_table);
+ 
+ 	if (IS_ERR(cnoc)) {
+ 		adreno_rpmh_free_bw_votes(ddr);
+diff --git a/adreno_gen7_hwsched_hfi.c b/adreno_gen7_hwsched_hfi.c
+index 29384db..c0b4d90 100644
+--- a/adreno_gen7_hwsched_hfi.c
++++ b/adreno_gen7_hwsched_hfi.c
+@@ -697,8 +697,7 @@ static void set_fence_signal_bit(struct adreno_device *adreno_dev,
+ 	char name[KGSL_FENCE_NAME_LEN];
+ 	char value[32] = "unknown";
+ 
+-	if (fence->ops->timeline_value_str)
+-		fence->ops->timeline_value_str(fence, value, sizeof(value));
++	scnprintf(value, sizeof(value), "%llu", fence->seqno);
+ 
+ 	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
+ 		dev_err(gmu_pdev_dev,
+@@ -2814,8 +2813,8 @@ static int _submit_hw_fence(struct adreno_device *adreno_dev,
+ 			obj->seq_no =  fence->seqno;
+ 		}
+ 		trace_adreno_input_hw_fence(drawobj->context->id, obj->ctxt_id,
+-			obj->seq_no, obj->flags, fence->ops->get_timeline_name ?
+-			fence->ops->get_timeline_name(fence) : "unknown");
++			obj->seq_no, obj->flags,
++			dma_fence_timeline_name(fence));
+ 
+ 		obj++;
+ 	}
+diff --git a/adreno_gen8_hwsched_hfi.c b/adreno_gen8_hwsched_hfi.c
+index 8e4e8dc..a605fb9 100644
+--- a/adreno_gen8_hwsched_hfi.c
++++ b/adreno_gen8_hwsched_hfi.c
+@@ -620,8 +620,7 @@ static void set_fence_signal_bit(struct adreno_device *adreno_dev,
+ 	char name[KGSL_FENCE_NAME_LEN];
+ 	char value[32] = "unknown";
+ 
+-	if (fence->ops->timeline_value_str)
+-		fence->ops->timeline_value_str(fence, value, sizeof(value));
++	scnprintf(value, sizeof(value), "%llu", fence->seqno);
+ 
+ 	if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
+ 		dev_err(GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev)),
+@@ -3363,8 +3362,8 @@ static int _submit_hw_fence(struct adreno_device *adreno_dev,
+ 			obj->seq_no =  fence->seqno;
+ 		}
+ 		trace_adreno_input_hw_fence(drawobj->context->id, obj->ctxt_id,
+-			obj->seq_no, obj->flags, fence->ops->get_timeline_name ?
+-			fence->ops->get_timeline_name(fence) : "unknown");
++			obj->seq_no, obj->flags,
++			dma_fence_timeline_name(fence));
+ 
+ 		obj->header = FIELD_PREP(GENMASK(15, 0), sizeof(*obj) >> 2);
+ 		obj++;
+diff --git a/adreno_hwsched.c b/adreno_hwsched.c
+index 5cac152..2214b87 100644
+--- a/adreno_hwsched.c
++++ b/adreno_hwsched.c
+@@ -2266,8 +2266,7 @@ static void _print_syncobj(struct adreno_device *adreno_dev, struct kgsl_drawobj
+ 		bool signaled = test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags);
+ 		char value[32] = "unknown";
+ 
+-		if (fence->ops->timeline_value_str)
+-			fence->ops->timeline_value_str(fence, value, sizeof(value));
++		scnprintf(value, sizeof(value), "%llu", fence->seqno);
+ 
+ 		dev_err(device->dev,
+ 			"dma fence[%d] signaled:%d kgsl:%d ctx:%llu seqno:%llu value:%s\n",
+diff --git a/kgsl.c b/kgsl.c
+index 3d087f5..fb5656e 100644
+--- a/kgsl.c
++++ b/kgsl.c
+@@ -108,7 +108,7 @@ static unsigned long kgsl_mm_get_unmapped_area(struct mm_struct *mm, struct file
+ 		     unsigned long addr, unsigned long len,
+ 		     unsigned long pgoff, unsigned long flags)
+ {
+-	return mm_get_unmapped_area(mm, file, addr, len, pgoff, flags);
++	return mm_get_unmapped_area(file, addr, len, pgoff, flags);
+ }
+ #endif
+ 
+@@ -394,13 +394,13 @@ static void kgsl_destroy_anon(struct kgsl_memdesc *memdesc)
+ 			 * were writable by the GPU.
+ 			 */
+ 			if (!(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY))
+-				set_page_dirty_lock(nth_page(page, j));
++				set_page_dirty_lock((page + j));
+ 
+ 			/*
+ 			 * Put the page reference taken using get_user_pages
+ 			 * during memdesc_sg_virt.
+ 			 */
+-			put_page(nth_page(page, j));
++			put_page((page + j));
+ 		}
+ 	}
+ 
+@@ -5206,7 +5206,7 @@ static int _register_device(struct kgsl_device *device)
+ 	 */
+ 	if (kgsl_mmu_has_feature(device, KGSL_MMU_IO_COHERENT) &&
+ 		IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT))
+-		device->dev->dma_coherent = true;
++		dev_set_dma_coherent(device->dev);
+ 
+ 	dma_set_max_seg_size(device->dev, (u32)DMA_BIT_MASK(32));
+ 
+diff --git a/kgsl_drawobj.c b/kgsl_drawobj.c
+index eaac2fc..459a5a6 100644
+--- a/kgsl_drawobj.c
++++ b/kgsl_drawobj.c
+@@ -205,7 +205,7 @@ static void syncobj_timer(struct timer_list *t)
+ 					&fence->flags);
+ 			const char *str = NULL;
+ 
+-			if (fence->ops->signaled && fence->ops->signaled(fence))
++			if (signaled)
+ 				retired = true;
+ 
+ 			if (!retired)
+@@ -308,7 +308,7 @@ static void trace_syncpoint_timeline_fence(struct kgsl_drawobj_sync *syncobj,
+ 		char fence_name[KGSL_FENCE_NAME_LEN];
+ 
+ 		snprintf(fence_name, sizeof(fence_name), "%s:%llu",
+-			fences[i]->ops->get_timeline_name(fences[i]),
++			dma_fence_timeline_name(fences[i]),
+ 			fences[i]->seqno);
+ 		if (expire) {
+ 			trace_syncpoint_fence_expire(syncobj, fence_name);
+diff --git a/kgsl_iommu.c b/kgsl_iommu.c
+index 3c62e68..731a412 100644
+--- a/kgsl_iommu.c
++++ b/kgsl_iommu.c
+@@ -257,7 +257,7 @@ static int _iopgtbl_unmap_pages(struct kgsl_iommu_pt *pt, u64 gpuaddr,
+ 		if (size_to_unmap == 0)
+ 			break;
+ #if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
+-		ret = qcom_arm_lpae_unmap_pages(ops, gpuaddr, size_to_unmap,
++		ret = ops->unmap_pages(ops, gpuaddr, size_to_unmap,
+ 				pgcount, NULL);
+ #else
+ 		ret = ops->unmap_pages(ops, gpuaddr, size_to_unmap,
+@@ -321,34 +321,28 @@ static size_t _iopgtbl_map_sg(struct kgsl_iommu_pt *pt, u64 gpuaddr,
+ 	u64 addr = gpuaddr;
+ 	int ret, i;
+ 
+-#if (KERNEL_VERSION(6, 1, 0) <= LINUX_VERSION_CODE)
+-	if (IS_ENABLED(CONFIG_IOMMU_IO_PGTABLE_LPAE)) {
+-		ret = qcom_arm_lpae_map_sg(ops, addr, sgt->sgl, sgt->nents, prot,
+-			GFP_KERNEL, &mapped);
+-#else
+-	if (ops->map_sg) {
+-		ret = ops->map_sg(ops, addr, sgt->sgl, sgt->nents, prot,
+-			GFP_KERNEL, &mapped);
+-#endif
+-		if (ret) {
+-			_iopgtbl_unmap(pt, gpuaddr, mapped);
+-			return 0;
+-		}
+-		return mapped;
+-	}
+-
+ 	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+-		size_t size = sg->length, map_size = 0;
++		size_t size = sg->length, map_size;
+ 		phys_addr_t phys = sg_phys(sg);
+ 
+-		ret = ops->map_pages(ops, addr, phys, PAGE_SIZE, size >> PAGE_SHIFT,
+-				     prot, GFP_KERNEL, &map_size);
+-		if (ret) {
+-			_iopgtbl_unmap(pt, gpuaddr, mapped);
+-			return 0;
++		while (size) {
++			size_t count, pgsize;
++
++			pgsize = iommu_pgsize(pt->info.cfg.pgsize_bitmap,
++					addr, phys, size, &count);
++			map_size = 0;
++			ret = pgsize ? ops->map_pages(ops, addr, phys, pgsize, count,
++					prot, GFP_KERNEL, &map_size) : -EINVAL;
++			mapped += map_size;
++			if (ret || !map_size) {
++				if (mapped)
++					_iopgtbl_unmap(pt, gpuaddr, mapped);
++				return 0;
++			}
++			addr += map_size;
++			phys += map_size;
++			size -= map_size;
+ 		}
+-		addr += size;
+-		mapped += map_size;
+ 	}
+ 
+ 	return mapped;
+@@ -1508,7 +1502,6 @@ static int kgsl_iopgtbl_alloc(struct kgsl_iommu_context *ctx, struct kgsl_iommu_
+ 	if (!cfg)
+ 		return -ENODEV;
+ 
+-	pt->info = adreno_smmu->pgtbl_info;
+ 	pt->info.cfg = *cfg;
+ 	pt->info.cfg.quirks &= ~IO_PGTABLE_QUIRK_ARM_TTBR1;
+ 	pt->info.cfg.tlb = &kgsl_iopgtbl_tlb_ops;
+@@ -2801,7 +2794,8 @@ static void kgsl_iommu_check_config(struct kgsl_mmu *mmu,
+ 	phandle = of_parse_phandle(node, "iommus", 0);
+ 
+ 	if (phandle) {
+-		if (of_device_is_compatible(phandle, "qcom,qsmmu-v500"))
++		if (of_device_is_compatible(phandle, "qcom,qsmmu-v500") ||
++				of_device_is_compatible(phandle, "arm,mmu-500"))
+ 			mmu->subtype = KGSL_IOMMU_SMMU_V500;
+ 		if (of_device_is_compatible(phandle, "qcom,adreno-smmu"))
+ 			set_bit(KGSL_MMU_IOPGTABLE, &mmu->features);
+diff --git a/kgsl_pool.c b/kgsl_pool.c
+index 9d6ebef..6919b17 100644
+--- a/kgsl_pool.c
++++ b/kgsl_pool.c
+@@ -519,7 +519,7 @@ done:
+ 	kgsl_zero_page(page, order, dev);
+ 
+ 	for (j = 0; j < (*page_size >> PAGE_SHIFT); j++) {
+-		p = nth_page(page, j);
++		p = page + j;
+ 		pages[pcount] = p;
+ 		pcount++;
+ 	}
+diff --git a/kgsl_pwrctrl.c b/kgsl_pwrctrl.c
+index 7c650d0..dd13d3d 100644
+--- a/kgsl_pwrctrl.c
++++ b/kgsl_pwrctrl.c
+@@ -2222,7 +2222,7 @@ static int register_thermal_cooling_device(struct kgsl_device *device, struct de
+ 	if (ret)
+ 		goto err;
+ 
+-	pwr->cooling_dev = thermal_of_cooling_device_register(np, name, device,
++	pwr->cooling_dev = thermal_of_cooling_device_register(np, 0, name, device,
+ 			&kgsl_cooling_ops);
+ 	if (IS_ERR(pwr->cooling_dev)) {
+ 		dev_pm_qos_remove_request(&pwr->pmqos_max_freq);
+diff --git a/kgsl_sharedmem.c b/kgsl_sharedmem.c
+index 239fda9..f1fc7d8 100644
+--- a/kgsl_sharedmem.c
++++ b/kgsl_sharedmem.c
+@@ -1480,7 +1480,7 @@ void kgsl_zero_page(struct page *p, unsigned int order,
+ 	int i;
+ 
+ 	for (i = 0; i < (1 << order); i++) {
+-		struct page *page = nth_page(p, i);
++		struct page *page = p + i;
+ 
+ 		clear_highpage(page);
+ 	}
+diff --git a/kgsl_snapshot.c b/kgsl_snapshot.c
+index f931b35..8727839 100644
+--- a/kgsl_snapshot.c
++++ b/kgsl_snapshot.c
+@@ -836,7 +836,7 @@ out:
+ 
+ /* Dump the sysfs binary data to the user */
+ static ssize_t snapshot_show(struct file *filep, struct kobject *kobj,
+-	struct bin_attribute *attr, char *buf, loff_t off,
++	const struct bin_attribute *attr, char *buf, loff_t off,
+ 	size_t count)
+ {
+ 	struct kgsl_device *device = kobj_to_device(kobj);
+diff --git a/kgsl_sync.c b/kgsl_sync.c
+index c7b63c6..1abff04 100644
+--- a/kgsl_sync.c
++++ b/kgsl_sync.c
+@@ -42,12 +42,12 @@ static inline void add_hw_fence(struct kgsl_sync_fence *kfence)
+ 	 * If dma fence is not signaled then increment the refcount one more time.
+ 	 * This refcount will be put back when this dma fence gets signaled.
+ 	 */
+-	spin_lock_irqsave(fence->lock, flags);
++	dma_fence_lock_irqsave(fence, flags);
+ 	if (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
+ 		kref_get(&kfence->hw_refcount);
+ 		__set_bit(KGSL_FENCE_FLAG_SIGNAL_REFCOUNT, &kfence->flags);
+ 	}
+-	spin_unlock_irqrestore(fence->lock, flags);
++	dma_fence_unlock_irqrestore(fence, flags);
+ }
+ 
+ #ifdef CONFIG_QCOM_KGSL_SYNX
+@@ -211,19 +211,6 @@ static bool kgsl_is_input_hw_fence(struct dma_fence *fence)
+ 
+ #else
+ 
+-#if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
+-#include <msm_hw_fence.h>
+-#else
+-#include <linux/soc/qcom/msm_hw_fence.h>
+-#endif
+-
+-static struct msm_hw_fence_descriptor {
+-	/** @handle: Handle for hardware fences */
+-	void *handle;
+-	/** @descriptor: Memory descriptor for hardware fences */
+-	struct msm_hw_fence_mem_addr mem_descriptor;
+-} kgsl_msm_hw_fence;
+-
+ int kgsl_hw_fence_soccp_vote(bool pwr_on)
+ {
+ 	return -EINVAL;
+@@ -231,131 +218,48 @@ int kgsl_hw_fence_soccp_vote(bool pwr_on)
+ 
+ int kgsl_hw_fence_init(struct kgsl_device *device)
+ {
+-	kgsl_msm_hw_fence.handle = msm_hw_fence_register(HW_FENCE_CLIENT_ID_CTX0,
+-				&kgsl_msm_hw_fence.mem_descriptor);
+-
+-	if (IS_ERR_OR_NULL(kgsl_msm_hw_fence.handle)) {
+-		dev_err(device->dev, "HW fences not supported: %d\n",
+-			PTR_ERR_OR_ZERO(kgsl_msm_hw_fence.handle));
+-		kgsl_msm_hw_fence.handle = NULL;
+-		return -EINVAL;
+-	}
+-
+-	INIT_LIST_HEAD(&hw_fence_list);
+-	spin_lock_init(&hw_fence_list_lock);
+-
+-	return 0;
++	return -EINVAL;
+ }
+ 
+ void kgsl_hw_fence_close(struct kgsl_device *device)
+ {
+-	destroy_all_hw_fences();
+-
+-	msm_hw_fence_deregister(kgsl_msm_hw_fence.handle);
+ }
+ 
+ void kgsl_hw_fence_populate_md(struct kgsl_device *device, struct kgsl_memdesc *md)
+ {
+-	md->physaddr = kgsl_msm_hw_fence.mem_descriptor.device_addr;
+-	md->size = kgsl_msm_hw_fence.mem_descriptor.size;
+-	md->hostptr = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
+ }
+ 
+ int kgsl_hw_fence_create(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
+ {
+-	struct msm_hw_fence_create_params params = {0};
+-	int ret;
+-
+-	params.fence = &kfence->fence;
+-	params.handle = &kfence->hw_fence_index;
+-
+-	ret = msm_hw_fence_create(kgsl_msm_hw_fence.handle, &params);
+-	if ((ret || IS_ERR_OR_NULL(params.handle))) {
+-		if (__ratelimit(&_rs))
+-			dev_err(device->dev, "Failed to create ctx:%d ts:%d hardware fence:%d\n",
+-				kfence->context_id, kfence->timestamp, ret);
+-			return -EINVAL;
+-	}
+-
+-	add_hw_fence(kfence);
+-
+-	return 0;
++	return -EINVAL;
+ }
+ 
+ int kgsl_hw_fence_add_waiter(struct kgsl_device *device, struct dma_fence *fence, u32 *hash_index)
+ {
+-	u64 handle = 0;
+-	int ret = msm_hw_fence_wait_update_v2(kgsl_msm_hw_fence.handle, &fence, &handle, NULL, 1,
+-			true);
+-
+-	if (ret)
+-		dev_err_ratelimited(device->dev,
+-			"Failed to add GMU as waiter ret:%d fence ctx:%llu ts:%llu\n",
+-			ret, fence->context, fence->seqno);
+-	else {
+-		if (hash_index)
+-			*hash_index = (u32)handle;
+-	}
+-
+-	return ret;
++	return -EINVAL;
+ }
+ 
+ bool kgsl_hw_fence_tx_slot_available(struct kgsl_device *device, u32 pending_hw_fence_count)
+ {
+-	void *ptr = kgsl_msm_hw_fence.mem_descriptor.virtual_addr;
+-	struct msm_hw_fence_hfi_queue_header *hdr = (struct msm_hw_fence_hfi_queue_header *)
+-		(ptr + sizeof(struct msm_hw_fence_hfi_queue_table_header));
+-	u32 queue_size_dwords = hdr->queue_size / sizeof(u32);
+-	u32 payload_size_dwords = hdr->pkt_size / sizeof(u32);
+-	u32 free_entries, write_idx = hdr->write_index, read_idx = hdr->read_index;
+-
+-	free_entries = read_idx <= write_idx ?
+-		queue_size_dwords - (write_idx - read_idx) :
+-		read_idx - write_idx;
+-
+-	free_entries /= payload_size_dwords;
+-
+-	/* Ensure free_entries does not become negative */
+-	if (free_entries == 0)
+-		return false;
+-
+-	free_entries -= 1;
+-
+-	if (free_entries > pending_hw_fence_count)
+-		return true;
+-
+ 	return false;
+ }
+ 
+ void _hw_fence_destroy(struct kgsl_sync_fence *kfence)
+ {
+-	msm_hw_fence_destroy(kgsl_msm_hw_fence.handle, &kfence->fence);
+ }
+ 
+-#define IPCC_GPU_PHYS_ID 4
+ void kgsl_hw_fence_trigger_cpu(struct kgsl_device *device, struct kgsl_sync_fence *kfence)
+ {
+-	int ret = msm_hw_fence_update_txq(kgsl_msm_hw_fence.handle, kfence->hw_fence_index,
+-				0, 0);
+-	if (ret) {
+-		dev_err_ratelimited(device->dev,
+-			"Failed to trigger hw fence via cpu: ctx:%d ts:%d ret:%d\n",
+-			kfence->context_id, kfence->timestamp, ret);
+-		return;
+-	}
+-
+-	msm_hw_fence_trigger_signal(kgsl_msm_hw_fence.handle, IPCC_GPU_PHYS_ID,
+-		IPCC_CLIENT_APSS, 0);
+ }
+ 
+ bool kgsl_hw_fence_signaled(struct dma_fence *fence)
+ {
+-	return test_bit(MSM_HW_FENCE_FLAG_SIGNALED_BIT, &fence->flags);
++	return false;
+ }
+ 
+ static bool kgsl_is_input_hw_fence(struct dma_fence *fence)
+ {
+-	return test_bit(MSM_HW_FENCE_FLAG_ENABLED_BIT, &fence->flags);
++	return false;
+ }
+ 
+ #endif
+@@ -761,8 +665,6 @@ static const struct dma_fence_ops kgsl_sync_fence_ops = {
+ 	.wait = dma_fence_default_wait,
+ 	.release = kgsl_sync_fence_release,
+ 
+-	.fence_value_str = kgsl_sync_fence_value_str,
+-	.timeline_value_str = kgsl_sync_timeline_value_str,
+ };
+ 
+ static void kgsl_sync_fence_callback(struct dma_fence *fence,
+@@ -855,14 +757,10 @@ static void kgsl_count_hw_fences(struct kgsl_drawobj_sync_event *event, struct d
+ 
+ void kgsl_get_fence_name(struct dma_fence *f, char *name, u32 max_size)
+ {
+-	int len = scnprintf(name, max_size, "%s %s", f->ops->get_driver_name(f),
+-			f->ops->get_timeline_name(f));
+-
+-	if (f->ops->fence_value_str) {
+-		len += scnprintf(name + len, max_size - len, ": ");
+-		f->ops->fence_value_str(f, name + len, max_size - len);
+-	}
+-
++	rcu_read_lock();
++	scnprintf(name, max_size, "%s %s: %llu", dma_fence_driver_name(f),
++			dma_fence_timeline_name(f), f->seqno);
++	rcu_read_unlock();
+ }
+ void kgsl_get_fence_info(struct kgsl_drawobj_sync_event *event)
+ {
+@@ -1309,6 +1207,5 @@ static const struct dma_fence_ops kgsl_syncsource_fence_ops = {
+ 	.wait = dma_fence_default_wait,
+ 	.release = kgsl_syncsource_fence_release,
+ 
+-	.fence_value_str = kgsl_syncsource_fence_value_str,
+ };
+ 
+diff --git a/kgsl_timeline.c b/kgsl_timeline.c
+index ac710af..0335dc9 100644
+--- a/kgsl_timeline.c
++++ b/kgsl_timeline.c
+@@ -79,10 +79,13 @@ struct dma_fence *kgsl_timelines_to_fence_array(struct kgsl_device *device,
+ 	}
+ 
+ 	array = dma_fence_array_create(count, fences,
+-		dma_fence_context_alloc(1), 0, any);
++		dma_fence_context_alloc(1), 0);
+ 
+-	if (array)
++	if (array) {
++		if (any)
++			atomic_set(&array->num_pending, 1);
+ 		return &array->base;
++	}
+ 
+ 	ret = -ENOMEM;
+ err:
+@@ -195,8 +198,7 @@ static bool timeline_fence_signaled(struct dma_fence *fence)
+ {
+ 	struct kgsl_timeline_fence *f = to_timeline_fence(fence);
+ 
+-	return !__dma_fence_is_later(fence->seqno, f->timeline->value,
+-		fence->ops);
++	return !__dma_fence_is_later(fence, fence->seqno, f->timeline->value);
+ }
+ 
+ static bool timeline_fence_enable_signaling(struct dma_fence *fence)
+@@ -235,8 +237,6 @@ static const struct dma_fence_ops timeline_fence_ops = {
+ 	.signaled = timeline_fence_signaled,
+ 	.release = timeline_fence_release,
+ 	.enable_signaling = timeline_fence_enable_signaling,
+-	.timeline_value_str = timeline_get_value_str,
+-	.use_64bit_seqno = true,
+ };
+ 
+ static void kgsl_timeline_add_fence(struct kgsl_timeline *timeline,
+@@ -336,7 +336,7 @@ struct dma_fence *kgsl_timeline_fence_alloc(struct kgsl_timeline *timeline,
+ 		return ERR_PTR(-ENOENT);
+ 	}
+ 
+-	dma_fence_init(&fence->base, &timeline_fence_ops,
++	dma_fence_init64(&fence->base, &timeline_fence_ops,
+ 		&timeline->lock, timeline->context, seqno);
+ 
+ 	INIT_LIST_HEAD(&fence->node);

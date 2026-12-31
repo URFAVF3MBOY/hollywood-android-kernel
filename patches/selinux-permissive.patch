@@ -1,0 +1,13 @@
+diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
+index c7d9147..4d693be 100644
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -153,7 +153,7 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
+ 	if (sscanf(page, "%d", &scan_value) != 1)
+ 		goto out;
+ 
+-	new_value = !!scan_value;
++	new_value = false;
+ 
+ 	old_value = enforcing_enabled();
+ 	if (new_value != old_value) {
