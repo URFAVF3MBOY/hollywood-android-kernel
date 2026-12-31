@@ -1,0 +1,73 @@
+diff --git a/drivers/spi/spi-geni-qcom.c b/drivers/spi/spi-geni-qcom.c
+index 6c57f83..b0d5ffb 100644
+--- a/drivers/spi/spi-geni-qcom.c
++++ b/drivers/spi/spi-geni-qcom.c
+@@ -14,6 +14,8 @@
+ #include <linux/io.h>
+ #include <linux/log2.h>
+ #include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+@@ -1066,6 +1068,30 @@ static int spi_geni_target_abort(struct spi_controller *spi)
+ 	return 0;
+ }
+ 
++static struct device *spi_geni_wrapper(struct device *dev)
++{
++	struct platform_device *pdev;
++	struct device_node *np;
++
++	np = of_parse_phandle(dev->of_node, "qcom,wrapper", 0);
++	if (!np)
++		return dev->parent;
++
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return NULL;
++
++	if (!platform_get_drvdata(pdev) ||
++	    !device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++		put_device(&pdev->dev);
++		return NULL;
++	}
++
++	put_device(&pdev->dev);
++	return &pdev->dev;
++}
++
+ static int spi_geni_probe(struct platform_device *pdev)
+ {
+ 	int ret, irq;
+@@ -1073,6 +1099,7 @@ static int spi_geni_probe(struct platform_device *pdev)
+ 	struct spi_geni_master *mas;
+ 	void __iomem *base;
+ 	struct device *dev = &pdev->dev;
++	struct device *wrapper;
+ 
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+@@ -1099,7 +1126,10 @@ static int spi_geni_probe(struct platform_device *pdev)
+ 	mas->irq = irq;
+ 	mas->dev = dev;
+ 	mas->se.dev = dev;
+-	mas->se.wrapper = dev_get_drvdata(dev->parent);
++	wrapper = spi_geni_wrapper(dev);
++	if (!wrapper)
++		return -EPROBE_DEFER;
++	mas->se.wrapper = dev_get_drvdata(wrapper);
+ 	mas->se.base = base;
+ 
+ 	mas->dev_data = device_get_match_data(&pdev->dev);
+@@ -1119,7 +1149,7 @@ static int spi_geni_probe(struct platform_device *pdev)
+ 	spi->prepare_message = spi_geni_prepare_message;
+ 	spi->transfer_one = spi_geni_transfer_one;
+ 	spi->can_dma = geni_can_dma;
+-	spi->dma_map_dev = dev->parent;
++	spi->dma_map_dev = wrapper;
+ 	spi->auto_runtime_pm = true;
+ 	spi->handle_err = spi_geni_handle_err;
+ 	spi->use_gpio_descriptors = true;

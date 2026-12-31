@@ -1,0 +1,3 @@
+#ifndef _HW_SOC_QCOM_MINIDUMP_H
+#define _HW_SOC_QCOM_MINIDUMP_H
+#endif

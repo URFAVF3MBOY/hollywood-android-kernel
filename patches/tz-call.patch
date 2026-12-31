@@ -1,0 +1,42 @@
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+index a4ed8ad..6c1b647 100644
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2892,6 +2892,26 @@ static const struct kernel_param_ops minidump_dest_param_ops = {
+ module_param_cb(minidump_dest, &minidump_dest_param_ops, NULL, 0644);
+ MODULE_PARM_DESC(minidump_dest, "Minidump SRAM destination: usb (default) or storage");
+ 
++int qcom_scm_tz_call(u32 fnid, const u32 arginfo, const u64 *args, u64 *ret, bool retry)
++{
++	struct qcom_scm_desc desc = {
++		.svc = (fnid >> 8) & 0xff,
++		.cmd = fnid & 0xff,
++		.arginfo = arginfo,
++		.owner = (fnid >> 24) & 0x3f,
++	};
++	struct qcom_scm_res res = { 0 };
++	int err;
++
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++	memcpy(desc.args, args, sizeof(desc.args));
++	err = qcom_scm_call(__scm->dev, &desc, &res);
++	memcpy(ret, res.result, sizeof(res.result));
++	return err;
++}
++EXPORT_SYMBOL_GPL(qcom_scm_tz_call);
++
+ static int qcom_scm_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_tzmem_pool_config pool_config;
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+index 37c36e2..295ff8b 100644
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -202,4 +202,6 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
+ int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
+ 				    u64 *result, u64 *response_type);
+ 
++int qcom_scm_tz_call(u32 fnid, const u32 arginfo, const u64 *args, u64 *ret, bool retry);
++
+ #endif

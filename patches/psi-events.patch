@@ -1,0 +1,134 @@
+diff --git a/include/trace/events/psi.h b/include/trace/events/psi.h
+new file mode 100644
+index 0000000..1205a0c
+--- /dev/null
++++ b/include/trace/events/psi.h
+@@ -0,0 +1,89 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) 2019, The Linux Foundation. All rights reserved.
++ */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM psi
++
++#if !defined(_TRACE_PSI_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_PSI_H
++
++#include <linux/types.h>
++#include <linux/tracepoint.h>
++#include <linux/psi_types.h>
++
++TRACE_EVENT(psi_memstall_enter,
++
++	TP_PROTO(struct task_struct *task),
++
++	TP_ARGS(task),
++
++	TP_STRUCT__entry(
++		__field(pid_t, pid)
++		__field(pid_t, tgid)
++	),
++
++	TP_fast_assign(
++		__entry->pid = task->pid;
++		__entry->tgid = task->tgid;
++	),
++
++	TP_printk("pid=%d tgid=%d", __entry->pid, __entry->tgid)
++);
++
++TRACE_EVENT(psi_memstall_leave,
++
++	TP_PROTO(struct task_struct *task),
++
++	TP_ARGS(task),
++
++	TP_STRUCT__entry(
++		__field(pid_t, pid)
++		__field(pid_t, tgid)
++	),
++
++	TP_fast_assign(
++		__entry->pid = task->pid;
++		__entry->tgid = task->tgid;
++	),
++
++	TP_printk("pid=%d tgid=%d", __entry->pid, __entry->tgid)
++);
++
++/*
++ * Every change to a task's PSI state flags. Emitted with the runqueue lock of
++ * task_cpu(task) held and interrupts disabled, after task->psi_flags has been
++ * updated, so a consumer can maintain per-cpu PSI-style counters without
++ * further synchronization.
++ */
++TRACE_EVENT(psi_flags_change,
++
++	TP_PROTO(struct task_struct *task, int clear, int set),
++
++	TP_ARGS(task, clear, set),
++
++	TP_STRUCT__entry(
++		__field(pid_t, pid)
++		__field(pid_t, tgid)
++		__field(int, clear)
++		__field(int, set)
++		__field(unsigned int, flags)
++	),
++
++	TP_fast_assign(
++		__entry->pid = task->pid;
++		__entry->tgid = task->tgid;
++		__entry->clear = clear;
++		__entry->set = set;
++		__entry->flags = task->psi_flags;
++	),
++
++	TP_printk("pid=%d tgid=%d clear=%#x set=%#x flags=%#x",
++		__entry->pid, __entry->tgid, __entry->clear, __entry->set,
++		__entry->flags)
++);
++
++#endif
++
++/* This part must be outside protection */
++#include <trace/define_trace.h>
+diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
+index a10f8e0..fffebed 100644
+--- a/kernel/sched/psi.c
++++ b/kernel/sched/psi.c
+@@ -142,6 +142,10 @@
+ #include "sched.h"
+ #include <trace/hooks/psi.h>
+ 
++#undef TRACE_INCLUDE_PATH
++#define CREATE_TRACE_POINTS
++#include <trace/events/psi.h>
++
+ static int psi_bug __read_mostly;
+ 
+ DEFINE_STATIC_KEY_FALSE(psi_disabled);
+@@ -909,6 +913,7 @@ static void psi_flags_change(struct task_struct *task, int clear, int set)
+ 
+ 	task->psi_flags &= ~clear;
+ 	task->psi_flags |= set;
++	trace_psi_flags_change(task, clear, set);
+ }
+ 
+ void psi_task_change(struct task_struct *task, int clear, int set)
+@@ -1080,6 +1085,7 @@ void psi_memstall_enter(unsigned long *flags)
+ 	psi_task_change(current, 0, TSK_MEMSTALL | TSK_MEMSTALL_RUNNING);
+ 
+ 	rq_unlock_irq(rq, &rf);
++	trace_psi_memstall_enter(current);
+ }
+ EXPORT_SYMBOL_GPL(psi_memstall_enter);
+ 
+@@ -1110,6 +1116,7 @@ void psi_memstall_leave(unsigned long *flags)
+ 	psi_task_change(current, TSK_MEMSTALL | TSK_MEMSTALL_RUNNING, 0);
+ 
+ 	rq_unlock_irq(rq, &rf);
++	trace_psi_memstall_leave(current);
+ }
+ EXPORT_SYMBOL_GPL(psi_memstall_leave);
+ 

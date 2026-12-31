@@ -1,11 +1,13 @@
 diff --git a/drivers/iio/adc/qcom-spmi-adc5.c b/drivers/iio/adc/qcom-spmi-adc5.c
-index 83ecd3a..ff5fb6b 100644
+index 83ecd3a..d018f17 100644
 --- a/drivers/iio/adc/qcom-spmi-adc5.c
 +++ b/drivers/iio/adc/qcom-spmi-adc5.c
-@@ -544,6 +544,10 @@ static const struct adc5_channels adc5_chans_pmic[ADC5_MAX_CHANNEL] = {
+@@ -544,6 +544,12 @@ static const struct adc5_channels adc5_chans_pmic[ADC5_MAX_CHANNEL] = {
  					SCALE_HW_CALIB_XOTHERM)
  	[ADC5_BAT_ID_100K_PU]	= ADC5_CHAN_TEMP("bat_id", 0,
  					SCALE_HW_CALIB_DEFAULT)
++	[ADC5_AMUX_THM1]	= ADC5_CHAN_VOLT("amux_thm1", 0,
++					SCALE_HW_CALIB_DEFAULT)
 +	[ADC5_BAT_THERM_100K_PU] = ADC5_CHAN_TEMP("bat_therm_100k_pu", 0,
 +					SCALE_HW_CALIB_BATT_THERM_100K)
 +	[ADC5_AMUX_THM4_100K_PU] = ADC5_CHAN_TEMP("amux_thm4_100k_pu", 0,

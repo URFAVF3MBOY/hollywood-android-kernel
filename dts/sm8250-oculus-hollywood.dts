@@ -2,6 +2,7 @@
 
 /dts-v1/;
 
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/arm/qcom,ids.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
@@ -38,6 +39,28 @@
 		};
 	};
 
+	vendor {
+		compatible = "simple-bus";
+
+		external_battery: oculus,external_battery {
+			compatible = "oculus,external-battery";
+			charging-suspend-thresh = <100>;
+			charging-resume-thresh = <95>;
+			meta,usb-ids = /bits/ 16 <0x2833 0xf6c0>;
+		};
+
+		charging_dock: oculus,charging_dock {
+			compatible = "oculus,charging-dock";
+			broadcast-period-min = <15>;
+			meta,usb-ids =
+				/bits/ 16 <0x2ec6 0x2202>,
+				/bits/ 16 <0x2ec6 0x2200>,
+				/bits/ 16 <0x2833 0x501d>,
+				/bits/ 16 <0x2ec6 0x2103>,
+				/bits/ 16 <0x2833 0x501b>;
+		};
+	};
+
 	fan: pwm-tach-fan {
 		compatible = "pwm-tach-fan";
 		reg = <0>;
@@ -68,9 +91,18 @@
 			no-map;
 		};
 
-		cont_splash_mem: memory@9c000000 {
+		cont_splash_mem: splash_region@9c000000 {
 			reg = <0x0 0x9c000000 0x0 0x2300000>;
 			no-map;
+		};
+
+		qseecom_mem: qseecom {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x0 0x0 0xffffffff>;
+			alignment = <0x0 0x400000>;
+			size = <0x0 0x2000000>;
+			reusable;
+			linux,cma-default;
 		};
 
 		dfps_data_mem: memory@9e300000 {
@@ -136,6 +168,13 @@
 			regulator-boot-on;
 		};
 
+		vreg_l14a_1p8: ldo14 {
+			regulator-name = "vreg_l14a_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		vreg_l17a_2p5: ldo17 {
 			regulator-name = "vreg_l17a_2p5";
 			regulator-min-microvolt = <2504000>;
@@ -157,14 +196,43 @@
 		compatible = "qcom,pm8150l-rpmh-regulators";
 		qcom,pmic-id = "c";
 
+		vreg_l11c_3p3: ldo11 {
+			regulator-name = "vreg_l11c_3p3";
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
 		vreg_bob: bob {
 			regulator-name = "vreg_bob";
 			regulator-min-microvolt = <3312000>;
-			regulator-max-microvolt = <3312000>;
+			regulator-max-microvolt = <3344000>;
 			regulator-always-on;
 			regulator-boot-on;
 		};
 	};
+};
+
+&soc {
+	qseecom@82400000 {
+		compatible = "qcom,qseecom";
+		reg = <0x0 0x82400000 0x0 0x3a00000>;
+		reg-names = "secapp-region";
+		memory-region = <&qseecom_mem>;
+		qcom,hlos-num-ce-hw-instances = <1>;
+		qcom,hlos-ce-hw-instance = <0>;
+		qcom,qsee-ce-hw-instance = <0>;
+		qcom,no-clock-support;
+		qcom,appsbl-qseecom-support;
+		qcom,commonlib64-loaded-by-uefi;
+		qcom,qsee-reentrancy-support = <2>;
+	};
+};
+
+&cdsp {
+	hollywood,rproc = <&cdsp>;
+	firmware-name = "cdsp.mdt";
+	status = "okay";
 };
 
 &i2c4 {
@@ -198,6 +266,13 @@
 &pm8150b_adc {
 	pinctrl-0 = <&pmb_adc_default>;
 	pinctrl-names = "default";
+
+	channel@d {
+		reg = <ADC5_AMUX_THM1>;
+		qcom,hw-settle-time = <200>;
+		qcom,pre-scaling = <1 1>;
+		label = "ipd_sensor";
+	};
 
 	channel@4a {
 		reg = <ADC5_BAT_THERM_100K_PU>;
@@ -305,6 +380,27 @@
 
 &pm8150l_lpg {
 	status = "okay";
+
+	led@1 {
+		reg = <1>;
+		label = "red";
+		color = <LED_COLOR_ID_RED>;
+		linux,default-trigger = "timer";
+	};
+
+	led@2 {
+		reg = <2>;
+		label = "green";
+		color = <LED_COLOR_ID_GREEN>;
+		linux,default-trigger = "timer";
+	};
+
+	led@3 {
+		reg = <3>;
+		label = "blue";
+		color = <LED_COLOR_ID_BLUE>;
+		linux,default-trigger = "timer";
+	};
 };
 
 &pon {
@@ -378,3 +474,9 @@
 	vdda-pll-supply = <&vreg_l18a_0p9>;
 	status = "okay";
 };
+
+#include "hollywood-display.dtsi"
+#include "hollywood-gpu.dtsi"
+#include "hollywood-syncboss.dtsi"
+#include "hollywood-camera.dtsi"
+#include "hollywood-cvp.dtsi"

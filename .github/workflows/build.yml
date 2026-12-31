@@ -2,12 +2,19 @@ name: build
 
 on:
   push:
+    branches: [main, gpu]
   workflow_dispatch:
 
 env:
   COMMIT: af63e347589d2845d9db5a2775388cdc966b2a12
+  DISPLAY: 5ad8f3738552a667a3718e79155f746331a0aa76
+  KGSL: 7f4e7b2763c099d927ae41f8209fa054a7f6891c
+  SEC: d23de07d746eb30ddbc57543bc5991a7e09e78a9
+  CAMERA: e2be573f482e5ae09f3ddc6ee604b79efbbaf137
+  CLO: https://git.codelinaro.org/clo/la/platform/vendor
   DTB: sm8250-oculus-hollywood
   LLVM_VER: 20
+  PAHOLE: v1.30
 
 jobs:
   build:
@@ -18,16 +25,55 @@ jobs:
       - name: tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-$LLVM_VER lld-$LLVM_VER llvm-$LLVM_VER bc bison flex libssl-dev libelf-dev libdw-dev dwarves cpio ccache kmod python3
+          sudo apt-get install -y -qq clang-$LLVM_VER lld-$LLVM_VER llvm-$LLVM_VER bc bison flex libssl-dev libelf-dev libdw-dev zlib1g-dev cmake cpio ccache kmod python3
+
+      - uses: actions/cache@v4
+        id: pahole
+        with:
+          path: ~/pahole
+          key: pahole-${{ env.PAHOLE }}
+
+      - name: pahole
+        run: |
+          if [ ! -x ~/pahole/bin/pahole ]; then
+            git clone -q --depth 1 --recurse-submodules --shallow-submodules -b $PAHOLE https://github.com/acmel/dwarves.git
+            cmake -S dwarves -B dwarves/build -D__LIB=lib -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX=$HOME/pahole
+            make -s -C dwarves/build -j$(nproc) install
+          fi
+          echo $HOME/pahole/bin >> $GITHUB_PATH
+          ~/pahole/bin/pahole --version
 
       - name: source
         run: |
-          mkdir linux && cd linux
-          git init -q
-          git remote add origin https://android.googlesource.com/kernel/common
-          git fetch -q --depth 1 origin $COMMIT
-          git checkout -q FETCH_HEAD
-          git apply ../patches/*.patch
+          get() { mkdir -p $1; git -C $1 init -q; git -C $1 fetch -q --depth 1 $2 $3; git -C $1 checkout -q FETCH_HEAD; }
+          get linux https://android.googlesource.com/kernel/common $COMMIT &
+          get display $CLO/opensource/display-drivers.git $DISPLAY &
+          get kgsl $CLO/qcom/opensource/graphics-kernel.git $KGSL &
+          get sec $CLO/qcom/opensource/securemsm-kernel.git $SEC &
+          (
+            git clone -q --depth 1 --filter=blob:none --sparse https://github.com/URFAVF3MBOY/quest2-kernel meta
+            git -C meta sparse-checkout set --no-cone techpack/camera/ drivers/media/platform/msm/cvp/ drivers/media/platform/msm/synx/ include/media/msm_cvp_vidc.h '/include/uapi/media/msm_cvp_*.h' include/uapi/media/msm_media_info.h include/uapi/media/synx.h include/trace/events/msm_cvp_events.h
+            git -C meta fetch -q --depth 1 --filter=blob:none origin $CAMERA
+            git -C meta checkout -q FETCH_HEAD
+          ) &
+          wait
+          git -C linux apply $PWD/patches/*.patch
+          cp -r drivers/hollywood linux/drivers/
+          D=linux/drivers/hollywood
+          for x in display kgsl sec; do
+            [ ! -d patches/$x ] || git -C $x apply $PWD/patches/$x/*.patch
+            mv $x $D/$x
+            rm -rf $D/$x/.git $D/$x/Kbuild $D/$x/Makefile
+            cp $D/gpu/$x.mk $D/$x/Makefile
+          done
+          mkdir linux/techpack
+          mv meta/techpack/camera linux/techpack/
+          git -C linux apply --directory=techpack/camera $PWD/patches/camera/*.patch
+          mkdir linux/techpack/cvp
+          mv meta/drivers/media/platform/msm/cvp meta/drivers/media/platform/msm/synx meta/include linux/techpack/cvp/
+          git -C linux apply --directory=techpack/cvp $PWD/patches/cvp/*.patch
+          echo 'obj-$(CONFIG_HOLLYWOOD) += techpack/cvp/' >> linux/Kbuild
+          echo 'obj-$(CONFIG_SPECTRA_CAMERA) += techpack/camera/' >> linux/Kbuild
 
       - uses: actions/cache/restore@v4
         with:
@@ -35,11 +81,13 @@ jobs:
           key: ccache-${{ env.COMMIT }}-${{ github.run_id }}
           restore-keys: ccache-${{ env.COMMIT }}-
 
+      - name: space
+        run: sudo mkdir -p /mnt/out && sudo chown $USER /mnt/out && ln -s /mnt/out out
+
       - name: config
         run: |
           Q=linux/arch/arm64/boot/dts/qcom
           cp dts/* $Q/
-          cp -r drivers/hollywood linux/drivers/
           sed -i "s/soc: soc@0 {/soc: soc {/" $Q/sm8250.dtsi
           grep -q "soc: soc {" $Q/sm8250.dtsi
           echo "dtb-\$(CONFIG_ARCH_QCOM) += $DTB.dtb" >> $Q/Makefile
@@ -61,10 +109,11 @@ jobs:
         run: |
           cd linux
           M="make O=../out ARCH=arm64 LLVM=-$LLVM_VER -j$(nproc)"
-          $M qcom/$DTB.dtb
-          $M CC="ccache clang-$LLVM_VER" prepare drivers/hollywood/ drivers/iio/adc/ drivers/thermal/
-          $M CC="ccache clang-$LLVM_VER" Image
+          $M qcom/$DTB.dtb || bad=1
+          $M CC="ccache clang-$LLVM_VER" -k prepare drivers/hollywood/ techpack/camera/ techpack/cvp/ drivers/iommu/arm/ drivers/clk/qcom/ drivers/iio/adc/ drivers/thermal/ || bad=1
+          $M CC="ccache clang-$LLVM_VER" LD="ld.lld-$LLVM_VER --error-limit=0" Image
           ccache -s
+          [ -z "$bad" ]
 
       - uses: actions/cache/save@v4
         if: ${{ always() }}
@@ -84,7 +133,7 @@ jobs:
           (cd rd && find . | cpio -o -H newc --quiet | gzip -9) > rd.gz
           B=out/arch/arm64/boot
           mkdir result
-          python3 scripts/mkboot.py $B/Image rd.gz $B/dts/qcom/$DTB.dtb "rdinit=/init clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=30 loglevel=7 printk.devkmsg=on console=tty0 fbcon=font:TER16x32 fbcon=rotate:3" result/boot.img
+          python3 scripts/mkboot.py $B/Image rd.gz $B/dts/qcom/$DTB.dtb "rdinit=/init clk_ignore_unused pd_ignore_unused regulator_ignore_unused firmware_class.path=/vendor/firmware,/vendor/firmware_mnt/image panic=30 loglevel=7 printk.devkmsg=on console=tty0 fbcon=font:TER16x32 fbcon=rotate:3" result/boot.img
           cp $B/Image $B/dts/qcom/$DTB.dtb result/
           cp out/.config result/config
           cd result && sha256sum * | tee SHA256SUMS

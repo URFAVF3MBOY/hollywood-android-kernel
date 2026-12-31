@@ -1,0 +1,117 @@
+diff --git a/msm/dsi/dsi_catalog.c b/msm/dsi/dsi_catalog.c
+index 52448fd..daec1b6 100644
+--- a/msm/dsi/dsi_catalog.c
++++ b/msm/dsi/dsi_catalog.c
+@@ -412,6 +412,7 @@ int dsi_catalog_phy_pll_setup(struct dsi_phy_hw *phy, u32 pll_ver)
+ 
+ 	switch (pll_ver) {
+ 	case DSI_PLL_VERSION_5NM:
++	case DSI_PLL_VERSION_7NM:
+ 		phy->ops.configure[MSM_DISP_OP_HWIO] = dsi_pll_5nm_configure;
+ 		phy->ops.pll_toggle[MSM_DISP_OP_HWIO] = dsi_pll_5nm_toggle;
+ 		break;
+diff --git a/msm/dsi/dsi_phy_hw.h b/msm/dsi/dsi_phy_hw.h
+index c533878..7c6a06b 100644
+--- a/msm/dsi/dsi_phy_hw.h
++++ b/msm/dsi/dsi_phy_hw.h
+@@ -66,6 +66,7 @@ enum dsi_phy_version {
+  * @DSI_PLL_VERSION_4NM:	4nm PLL
+  * @DSI_PLL_VERSION_4NM_HFI:	4nm PLL
+  * @DSI_PLL_VERSION_5NM:	5nm PLL
++ * @DSI_PLL_VERSION_7NM:	7nm PLL
+  * @DSI_PLL_VERSION_10NM:	10nm PLL
+  * @DSI_PLL_VERSION_14NM:	14nm PLL
+  * @DSI_PLL_VERSION_UNKNOWN:	Unknown PLL version
+@@ -76,6 +77,7 @@ enum dsi_pll_version {
+ 	DSI_PLL_VERSION_4NM,
+ 	DSI_PLL_VERSION_4NM_HFI,
+ 	DSI_PLL_VERSION_5NM,
++	DSI_PLL_VERSION_7NM,
+ 	DSI_PLL_VERSION_10NM,
+ 	DSI_PLL_VERSION_14NM,
+ 	DSI_PLL_VERSION_UNKNOWN
+diff --git a/msm/dsi/dsi_pll.c b/msm/dsi/dsi_pll.c
+index 42e145a..180462f 100644
+--- a/msm/dsi/dsi_pll.c
++++ b/msm/dsi/dsi_pll.c
+@@ -22,6 +22,7 @@ static int dsi_pll_clock_register(struct platform_device *pdev,
+ 
+ 	switch (pll_res->pll_revision) {
+ 	case DSI_PLL_5NM:
++	case DSI_PLL_7NM:
+ 		rc = dsi_pll_clock_register_5nm(pdev, pll_res);
+ 		break;
+ 	case DSI_PLL_4NM:
+@@ -50,6 +51,7 @@ int dsi_pll_program_slave(struct dsi_pll_resource *pll_res, bool skip_op)
+ 
+ 	switch (pll_res->pll_revision) {
+ 	case DSI_PLL_5NM:
++	case DSI_PLL_7NM:
+ 		rc = dsi_pll_5nm_program_slave(pll_res, skip_op);
+ 		break;
+ 	case DSI_PLL_4NM:
+@@ -310,6 +312,8 @@ int dsi_pll_init(struct platform_device *pdev, struct dsi_pll_resource **pll)
+ 	}
+ 	else if (!strcmp(label, "dsi_pll_5nm"))
+ 		pll_res->pll_revision = DSI_PLL_5NM;
++	else if (!strcmp(label, "dsi_pll_7nm_v4_1"))
++		pll_res->pll_revision = DSI_PLL_7NM;
+ 	else if (!strcmp(label, "dsi_pll_14nm"))
+ 		pll_res->pll_revision = DSI_PLL_14NM;
+ 	else
+diff --git a/msm/dsi/dsi_pll.h b/msm/dsi/dsi_pll.h
+index ae81e6d..33d4fe9 100644
+--- a/msm/dsi/dsi_pll.h
++++ b/msm/dsi/dsi_pll.h
+@@ -64,6 +64,7 @@ enum {
+ 	DSI_PLL_4NM,
+ 	DSI_PLL_4NM_HFI,
+ 	DSI_PLL_5NM,
++	DSI_PLL_7NM,
+ 	DSI_PLL_10NM,
+ 	DSI_PLL_14NM,
+ 	DSI_UNKNOWN_PLL,
+diff --git a/msm/dsi/dsi_pll_5nm.c b/msm/dsi/dsi_pll_5nm.c
+index bddb427..e2eb87b 100644
+--- a/msm/dsi/dsi_pll_5nm.c
++++ b/msm/dsi/dsi_pll_5nm.c
+@@ -66,7 +66,7 @@ struct dsi_pll_5nm {
+ static inline bool dsi_pll_5nm_is_hw_revision(
+ 		struct dsi_pll_resource *rsc)
+ {
+-	return (rsc->pll_revision == DSI_PLL_5NM) ?
++	return (rsc->pll_revision == DSI_PLL_5NM || rsc->pll_revision == DSI_PLL_7NM) ?
+ 		true : false;
+ }
+ 
+@@ -290,6 +290,16 @@ static void dsi_pll_calc_dec_frac(struct dsi_pll_5nm *pll,
+ 	dec = div_u64(dec_multiple, multiplier);
+ 
+ 	switch (rsc->pll_revision) {
++	case DSI_PLL_7NM:
++		if (pll_freq <= 1000000000ULL)
++			regs->pll_clock_inverters = 0xA0;
++		else if (pll_freq <= 2500000000ULL)
++			regs->pll_clock_inverters = 0x20;
++		else if (pll_freq <= 3020000000ULL)
++			regs->pll_clock_inverters = 0x00;
++		else
++			regs->pll_clock_inverters = 0x40;
++		break;
+ 	case DSI_PLL_5NM:
+ 	default:
+ 		if (pll_freq <= 1000000000ULL)
+@@ -402,9 +412,11 @@ static void dsi_pll_config_hzindep_reg(struct dsi_pll_5nm *pll,
+ 		if (vco_rate < 1520000000ULL)
+ 			DSI_PLL_REG_W(pll_base, PLL_VCO_CONFIG_1, 0x08);
+ 		else if (vco_rate < 2990000000ULL)
+-			DSI_PLL_REG_W(pll_base, PLL_VCO_CONFIG_1, 0x00);
++			DSI_PLL_REG_W(pll_base, PLL_VCO_CONFIG_1,
++					rsc->pll_revision == DSI_PLL_7NM ? 0x01 : 0x00);
+ 		else
+-			DSI_PLL_REG_W(pll_base, PLL_VCO_CONFIG_1, 0x01);
++			DSI_PLL_REG_W(pll_base, PLL_VCO_CONFIG_1,
++					rsc->pll_revision == DSI_PLL_7NM ? 0x00 : 0x01);
+ 
+ 		break;
+ 	}

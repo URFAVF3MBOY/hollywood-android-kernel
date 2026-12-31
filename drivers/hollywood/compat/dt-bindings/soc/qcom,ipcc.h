@@ -1,0 +1,3 @@
+#ifndef _HW_DT_BINDINGS_SOC_QCOM_IPCC_H
+#define _HW_DT_BINDINGS_SOC_QCOM_IPCC_H
+#endif

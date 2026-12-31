@@ -1,0 +1,113 @@
+diff --git a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+index 795e8ec..39a5af9 100644
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -430,6 +430,90 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
+ 	{ }
+ };
+ 
++#define QCOM_SECURE_PT_PAGES	256
++
++static struct qcom_secure_pt {
++	struct arm_smmu_domain *domain;
++	spinlock_t lock;
++	void *base;
++	DECLARE_BITMAP(used, QCOM_SECURE_PT_PAGES);
++} qcom_secure_pt[4];
++
++static struct qcom_secure_pt *qcom_secure_pt_find(void *cookie)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(qcom_secure_pt); i++)
++		if (qcom_secure_pt[i].domain == cookie)
++			return &qcom_secure_pt[i];
++	return NULL;
++}
++
++static void *qcom_secure_pt_alloc(void *cookie, size_t size, gfp_t gfp)
++{
++	struct qcom_secure_pt *pt = qcom_secure_pt_find(cookie);
++	unsigned long flags;
++	void *page;
++	int n;
++
++	if (!pt || size > PAGE_SIZE)
++		return NULL;
++	spin_lock_irqsave(&pt->lock, flags);
++	n = find_first_zero_bit(pt->used, QCOM_SECURE_PT_PAGES);
++	if (n < QCOM_SECURE_PT_PAGES)
++		__set_bit(n, pt->used);
++	spin_unlock_irqrestore(&pt->lock, flags);
++	if (n >= QCOM_SECURE_PT_PAGES)
++		return NULL;
++	page = pt->base + n * PAGE_SIZE;
++	return memset(page, 0, PAGE_SIZE);
++}
++
++static void qcom_secure_pt_free(void *cookie, void *pages, size_t size)
++{
++	struct qcom_secure_pt *pt = qcom_secure_pt_find(cookie);
++	unsigned long flags;
++
++	if (!pt)
++		return;
++	spin_lock_irqsave(&pt->lock, flags);
++	__clear_bit((pages - pt->base) / PAGE_SIZE, pt->used);
++	spin_unlock_irqrestore(&pt->lock, flags);
++}
++
++static int qcom_secure_pt_init(struct arm_smmu_domain *smmu_domain,
++		struct io_pgtable_cfg *cfg, u32 vmid)
++{
++	struct qcom_scm_vmperm perm[] = {
++		{ QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RW },
++		{ vmid, QCOM_SCM_PERM_READ },
++	};
++	struct qcom_secure_pt *pt = qcom_secure_pt_find(smmu_domain);
++	u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS);
++	int order = get_order(QCOM_SECURE_PT_PAGES * PAGE_SIZE);
++	int ret;
++
++	if (!pt) {
++		pt = qcom_secure_pt_find(NULL);
++		if (!pt)
++			return -ENOSPC;
++		pt->base = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, order);
++		if (!pt->base)
++			return -ENOMEM;
++		ret = qcom_scm_assign_mem(virt_to_phys(pt->base),
++				PAGE_SIZE << order, &src, perm, ARRAY_SIZE(perm));
++		if (ret) {
++			free_pages((unsigned long)pt->base, order);
++			return ret;
++		}
++		spin_lock_init(&pt->lock);
++		pt->domain = smmu_domain;
++	}
++	cfg->alloc = qcom_secure_pt_alloc;
++	cfg->free = qcom_secure_pt_free;
++	return 0;
++}
++
+ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
+ {
+@@ -437,6 +521,7 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
+ 	const struct of_device_id *client_match;
+ 	int cbndx = smmu_domain->cfg.cbndx;
++	u32 vmid;
+ 
+ 	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
+ 
+@@ -445,6 +530,9 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
+ 	if (client_match)
+ 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
+ 
++	if (!of_property_read_u32(dev->of_node, "qcom,iommu-vmid", &vmid))
++		return qcom_secure_pt_init(smmu_domain, pgtbl_cfg, vmid);
++
+ 	return 0;
+ }
+ 

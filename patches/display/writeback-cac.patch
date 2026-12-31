@@ -1,0 +1,1346 @@
+diff --git a/include/uapi/display/drm/sde_drm.h b/include/uapi/display/drm/sde_drm.h
+index 089e219..476b9cf 100644
+--- a/include/uapi/display/drm/sde_drm.h
++++ b/include/uapi/display/drm/sde_drm.h
+@@ -1198,7 +1198,8 @@ struct sde_drm_privacy_layer_v2 {
+ #define DRM_MSM_DEREGISTER_EVENT       0x42
+ #define DRM_MSM_RMFB2                  0x43
+ #define DRM_MSM_POWER_CTRL             0x44
+-#define DRM_MSM_DISPLAY_HINT           0x45
++#define DRM_MSM_CAC_WRITEBACK_TRIGGER  0x45
++#define DRM_MSM_DISPLAY_HINT           0x47
+ #define DRM_MSM_EARLY_EPT              0x46
+ 
+ /* sde custom events */
+@@ -1433,6 +1434,8 @@ enum sde_drm_wb_functional_mode {
+ 			DRM_MSM_RMFB2), unsigned int)
+ #define DRM_IOCTL_MSM_POWER_CTRL DRM_IOW((DRM_COMMAND_BASE + \
+ 			DRM_MSM_POWER_CTRL), struct drm_msm_power_ctrl)
++#define DRM_IOCTL_MSM_CAC_WRITEBACK_TRIGGER DRM_IO(DRM_COMMAND_BASE + \
++			DRM_MSM_CAC_WRITEBACK_TRIGGER)
+ #define DRM_IOCTL_MSM_DISPLAY_HINT DRM_IOW((DRM_COMMAND_BASE + \
+ 			DRM_MSM_DISPLAY_HINT), struct drm_msm_display_hint)
+ #define DRM_IOCTL_MSM_EARLY_EPT DRM_IOW((DRM_COMMAND_BASE + \
+diff --git a/msm/msm_atomic.c b/msm/msm_atomic.c
+index 800a90f..d13eb6b 100644
+--- a/msm/msm_atomic.c
++++ b/msm/msm_atomic.c
+@@ -24,6 +24,9 @@
+ #include "msm_gem.h"
+ #include "msm_kms.h"
+ #include "sde_trace.h"
++#include "sde_connector.h"
++#include "sde_crtc.h"
++#include "sde_encoder.h"
+ #include <drm/drm_atomic_uapi.h>
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+ #include <linux/dma-fence-chain.h>
+@@ -31,11 +34,16 @@
+ 
+ #define MULTIPLE_CONN_DETECTED(x) (x > 1)
+ 
++#define MSM_COMMIT_FLAG_DPU_CAC		0x1
++#define MSM_COMMIT_FLAG_AUTOMATIC	0x2
++#define MSM_COMMIT_FLAG_CANCEL_DEFERRED	0x4
++
+ struct msm_commit {
+ 	struct drm_device *dev;
+ 	struct drm_atomic_state *state;
+ 	uint32_t crtc_mask;
+ 	uint32_t plane_mask;
++	uint32_t flags;
+ 	bool nonblock;
+ 	struct kthread_work commit_work;
+ };
+@@ -658,6 +666,87 @@ int msm_atomic_prepare_fb(struct drm_plane *plane,
+ 	return msm_framebuffer_prepare(new_state->fb, kms->aspace);
+ }
+ 
++/* Submit commit to its kthread's work queue */
++static void msm_queue_commit_work(struct drm_device *dev,
++		struct msm_commit *commit)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	int i;
++
++	for (i = 0; i < priv->num_crtcs; i++) {
++		if (commit->crtc_mask & drm_crtc_mask(priv->crtcs[i])) {
++			kthread_queue_work(&priv->disp_thread[i].worker,
++				&commit->commit_work);
++			return;
++		}
++	}
++
++	BUG_ON(i == priv->num_crtcs);
++}
++
++/**
++ * msm_set_deferred_commit - flush last deferred commit and update
++ * @dev: DRM device
++ * @commit: a valid commit to be marked as deferred
++ */
++static void msm_set_deferred_commit(struct drm_device *dev,
++		struct msm_commit *commit)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	struct msm_commit *pending_commit;
++
++	BUG_ON(!commit->nonblock);
++
++	pending_commit = xchg(&priv->deferred_commit, commit);
++	if (pending_commit && commit != pending_commit)
++		msm_queue_commit_work(dev, pending_commit);
++}
++
++/**
++ * msm_prepare_auto_commit - update state before re-commiting
++ * @state: the driver state object
++ */
++static void msm_prepare_auto_commit(struct drm_atomic_state *state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *old_crtc_state;
++	int i;
++
++	SDE_ATRACE_BEGIN(__func__);
++
++	/*
++	 * Update commit_count on the output sde_fence_context as well as
++	 * the connector retire fence to account for the fact that the same
++	 * state is being committed again. Note that fences returned to
++	 * userspace will be signaled only upon initial completion of the
++	 * commit. This is fine -- auto commits are only used for CAC, in
++	 * which case HWComposer uses shared buffer mode and does not wait
++	 * on fences.
++	 */
++	for_each_old_crtc_in_state(state, crtc, old_crtc_state, i) {
++		if (crtc->state->active || crtc->state->active_changed)
++			sde_crtc_prepare_commit(crtc, old_crtc_state);
++	}
++
++	SDE_ATRACE_END(__func__);
++}
++
++/* Check if the commit should be requeued */
++static bool msm_atomic_should_requeue(struct drm_device *dev,
++		struct drm_atomic_state *old_state)
++{
++	struct drm_crtc *crtc;
++	struct drm_crtc_state *new_crtc_state;
++	int i;
++
++	for_each_new_crtc_in_state(old_state, crtc, new_crtc_state, i) {
++		if (new_crtc_state->active)
++			return true;
++	}
++
++	return false;
++}
++
+ /* The (potentially) asynchronous part of the commit.  At this point
+  * nothing can fail short of armageddon.
+  */
+@@ -667,17 +756,38 @@ static void complete_commit(struct msm_commit *c)
+ 	struct drm_device *dev = state->dev;
+ 	struct msm_drm_private *priv = dev->dev_private;
+ 	struct msm_kms *kms = priv->kms;
++	struct msm_commit *pending_commit = NULL;
++	bool skip_modeset = false;
++
++	if (c->flags & MSM_COMMIT_FLAG_AUTOMATIC) {
++		/*
++		 * Since this commit has been performed at least once (and
++		 * associated fences have been signaled), release it if a
++		 * new commit is pending.
++		 */
++		if (c->flags & MSM_COMMIT_FLAG_CANCEL_DEFERRED)
++			goto cleanup;
++
++		msm_prepare_auto_commit(state);
++		skip_modeset = true;
++	}
+ 
+ 	drm_atomic_helper_wait_for_fences(dev, state, false);
+ 
+ 	kms->funcs->prepare_commit(kms, state);
+ 
+-	msm_atomic_helper_commit_modeset_disables(dev, state);
++	if (!skip_modeset)
++		msm_atomic_helper_commit_modeset_disables(dev, state);
+ 
+ 	drm_atomic_helper_commit_planes(dev, state,
+ 				DRM_PLANE_COMMIT_ACTIVE_ONLY);
+ 
+-	msm_atomic_helper_commit_modeset_enables(dev, state);
++	if (!skip_modeset)
++		msm_atomic_helper_commit_modeset_enables(dev, state);
++	else if (kms->funcs->commit) {
++		/* called by modeset_enables; performs crtc commit kickoff */
++		kms->funcs->commit(kms, state);
++	}
+ 
+ 	/* NOTE: _wait_for_vblanks() only waits for vblank on
+ 	 * enabled CRTCs.  So we end up faulting when disabling
+@@ -698,6 +808,30 @@ static void complete_commit(struct msm_commit *c)
+ 
+ 	kms->funcs->complete_commit(kms, state);
+ 
++	spin_lock(&priv->pending_crtcs_event.lock);
++
++	/*
++	 * To avoid blocking in msm_atomic_commit(), only reschedule if we
++	 * don't have a pending commit on the same crtc and the crtc is still
++	 * active.
++	 */
++	if ((c->flags & MSM_COMMIT_FLAG_DPU_CAC) &&
++			!(c->crtc_mask & priv->waiting_crtcs)) {
++		c->flags |= MSM_COMMIT_FLAG_AUTOMATIC;
++
++		pending_commit = xchg(&priv->deferred_commit, c);
++		if (pending_commit && c != pending_commit)
++			msm_queue_commit_work(dev, pending_commit);
++		else if (msm_atomic_should_requeue(dev, state))
++			msm_flush_deferred_commit(dev);
++
++		spin_unlock(&priv->pending_crtcs_event.lock);
++		return;
++	}
++
++	spin_unlock(&priv->pending_crtcs_event.lock);
++
++cleanup:
+ 	drm_atomic_state_put(state);
+ 
+ 	commit_destroy(c);
+@@ -736,6 +870,73 @@ static struct msm_commit *commit_init(struct drm_atomic_state *state,
+ 	return c;
+ }
+ 
++/**
++ * msm_flush_deferred_commit_mask - flush if deferred commit's crtc or
++ * plane mask matches the new commit
++ * @dev: DRM device
++ * @commit: new atomic commit; flush unconditionally if NULL
++ */
++static void msm_flush_deferred_commit_mask(struct drm_device *dev,
++		struct msm_commit *commit)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	struct msm_commit *pending;
++
++	pending = xchg(&priv->deferred_commit, NULL);
++	if (!pending)
++		return;
++
++	if (commit) {
++		if ((commit->crtc_mask & pending->crtc_mask) ||
++				(commit->plane_mask & pending->plane_mask)) {
++			pending->flags |= MSM_COMMIT_FLAG_CANCEL_DEFERRED;
++			msm_queue_commit_work(dev, pending);
++		} else
++			msm_set_deferred_commit(dev, pending); /* restore */
++
++		return;
++	}
++
++	msm_queue_commit_work(dev, pending);
++}
++
++static bool msm_is_cac_commit(struct drm_crtc_state *state)
++{
++	struct drm_connector *conn;
++	struct drm_connector_state *conn_state;
++	int i;
++
++	for_each_new_connector_in_state(state->state, conn, conn_state, i) {
++		if (conn->connector_type != DRM_MODE_CONNECTOR_VIRTUAL)
++			continue;
++
++		if (sde_connector_get_property(
++				conn_state, CONNECTOR_PROP_WB_CAC))
++			return true;
++	}
++
++	return false;
++}
++
++/**
++ * msm_disarm_wb_cac - cancel the existing commit if writeback hasn't
++ *    started yet. Unblocks the crtc_commit thread that's waiting on
++ *    cac_kickoff_fired.
++ * @dev:	DRM device
++ * @commit:	new atomic commit
++ */
++static void msm_disarm_wb_cac(struct drm_device *dev,
++		struct msm_commit *commit)
++{
++	if (commit->flags & MSM_COMMIT_FLAG_DPU_CAC)
++		sde_encoder_trigger_wb_cac(dev, /* disarm */ true);
++}
++
++void msm_flush_deferred_commit(struct drm_device *dev)
++{
++	msm_flush_deferred_commit_mask(dev, NULL);
++}
++
+ /* Start display thread function */
+ static void msm_atomic_commit_dispatch(struct drm_device *dev,
+ 		struct drm_atomic_state *state, struct msm_commit *commit)
+@@ -852,8 +1053,11 @@ int msm_atomic_commit(struct drm_device *dev,
+ 	/*
+ 	 * Figure out what crtcs we have:
+ 	 */
+-	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
+ 		c->crtc_mask |= drm_crtc_mask(crtc);
++		if (nonblock && msm_is_cac_commit(crtc_state))
++			c->flags |= MSM_COMMIT_FLAG_DPU_CAC;
++	}
+ 
+ 	/*
+ 	 * Figure out what fence to wait for:
+@@ -898,6 +1102,16 @@ int msm_atomic_commit(struct drm_device *dev,
+ 
+ 	/* Start Atomic */
+ 	spin_lock(&priv->pending_crtcs_event.lock);
++
++	/*
++	 * If there's a deferred CAC commit that hasn't been processed
++	 * yet (e.g. because the DSI connector is disabled), we need to
++	 * queue it now to make sure pending_crtcs_event gets signaled.
++	 */
++	msm_flush_deferred_commit_mask(dev, c);
++	msm_disarm_wb_cac(dev, c);
++
++	priv->waiting_crtcs |= c->crtc_mask;
+ 	ret = wait_event_interruptible_locked(priv->pending_crtcs_event,
+ 			!(priv->pending_crtcs & c->crtc_mask) &&
+ 			!(priv->pending_planes & c->plane_mask));
+@@ -906,6 +1120,8 @@ int msm_atomic_commit(struct drm_device *dev,
+ 		priv->pending_crtcs |= c->crtc_mask;
+ 		priv->pending_planes |= c->plane_mask;
+ 	}
++	priv->waiting_crtcs &= ~c->crtc_mask;
++
+ 	spin_unlock(&priv->pending_crtcs_event.lock);
+ 
+ 	if (ret)
+diff --git a/msm/msm_drv.c b/msm/msm_drv.c
+index 411510b..c8e70f8 100644
+--- a/msm/msm_drv.c
++++ b/msm/msm_drv.c
+@@ -59,6 +59,7 @@
+ #include "msm_kms.h"
+ #include "msm_mmu.h"
+ #include "sde_wb.h"
++#include "sde_trace.h"
+ #include "sde_dbg.h"
+ #include "hfi_msm_drv.h"
+ #include <linux/msm_hdcp.h>
+@@ -1022,6 +1023,14 @@ static int msm_drm_component_init(struct device *dev)
+ 	priv->wq = alloc_ordered_workqueue("msm_drm", 0);
+ 	init_waitqueue_head(&priv->pending_crtcs_event);
+ 
++	/* Set thresholds for mild and severe tears on the writeback trigger */
++	priv->wb_mild_tear_threshold = 128;
++	priv->wb_severe_tear_threshold = 32;
++	of_property_read_u32(ddev->dev->of_node, "qcom,sde-wb-mild-tear-threshold",
++		&priv->wb_mild_tear_threshold);
++	of_property_read_u32(ddev->dev->of_node, "qcom,sde-wb-severe-tear-threshold",
++		&priv->wb_severe_tear_threshold);
++
+ 	INIT_LIST_HEAD(&priv->client_event_list);
+ 	INIT_LIST_HEAD(&priv->inactive_list);
+ 	INIT_LIST_HEAD(&priv->vm_client_list);
+@@ -2023,6 +2032,23 @@ static int msm_ioctl_display_early_ept(struct drm_device *dev, void *data,
+ 	return 0;
+ }
+ 
++static int msm_ioctl_cac_writeback_trigger(struct drm_device *dev, void *data,
++			struct drm_file *file_priv)
++{
++	SDE_ATRACE_BEGIN(__func__);
++
++	/*
++	 * If writeback-based chromatic aberration correction is enabled,
++	 * kick off the deferred msm_commit immediately instead of waiting
++	 * for the next vsync
++	 */
++	msm_flush_deferred_commit(dev);
++
++	SDE_ATRACE_END(__func__);
++
++	return 0;
++}
++
+ static const struct drm_ioctl_desc msm_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(MSM_GEM_NEW,      msm_ioctl_gem_new,      DRM_AUTH|DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(MSM_GEM_CPU_PREP, msm_ioctl_gem_cpu_prep, DRM_AUTH|DRM_RENDER_ALLOW),
+@@ -2036,6 +2062,9 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(MSM_RMFB2, msm_ioctl_rmfb2, DRM_UNLOCKED),
+ 	DRM_IOCTL_DEF_DRV(MSM_POWER_CTRL, msm_ioctl_power_ctrl,
+ 			DRM_RENDER_ALLOW),
++	DRM_IOCTL_DEF_DRV(MSM_CAC_WRITEBACK_TRIGGER,
++			msm_ioctl_cac_writeback_trigger,
++			DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(MSM_DISPLAY_HINT, msm_ioctl_display_hint_ops,
+ 			DRM_UNLOCKED),
+ 	DRM_IOCTL_DEF_DRV(MSM_EARLY_EPT, msm_ioctl_display_early_ept,
+diff --git a/msm/msm_drv.h b/msm/msm_drv.h
+index c94f76a..2e0b3be 100644
+--- a/msm/msm_drv.h
++++ b/msm/msm_drv.h
+@@ -178,6 +178,7 @@ enum msm_mdp_plane_property {
+ 	PLANE_PROP_SRC_RECT_EXT,
+ 	PLANE_PROP_DST_RECT_EXT,
+ 	PLANE_PROP_COLOR_MASK_OVERRIDE,
++	PLANE_PROP_COLOR_FILTER,
+ 
+ 	/* LSR plane properties */
+ 	PLANE_PROP_IN_BBOX,
+@@ -308,6 +309,7 @@ enum msm_mdp_conn_property {
+ 	CONNECTOR_PROP_DSC_MODE,
+ 	CONNECTOR_PROP_WB_USAGE_TYPE,
+ 	CONNECTOR_PROP_WB_ROT_TYPE,
++	CONNECTOR_PROP_WB_CAC,
+ 	CONNECTOR_PROP_WB_ROT_BYTES_PER_CLK,
+ 	CONNECTOR_PROP_BPP_MODE,
+ 	CONNECTOR_PROP_SPR_MODE,
+@@ -1352,6 +1354,8 @@ enum msm_mdp_batch_type {
+ 	MSM_MDP_BATCH_TYPE_LSR  = 1,
+ };
+ 
++struct msm_commit;
++
+ struct msm_drm_private {
+ 
+ 	struct drm_device *dev;
+@@ -1409,8 +1413,13 @@ struct msm_drm_private {
+ 	/* crtcs pending async atomic updates: */
+ 	uint32_t pending_crtcs;
+ 	uint32_t pending_planes;
++	uint32_t waiting_crtcs;
+ 	wait_queue_head_t pending_crtcs_event;
+ 
++	struct msm_commit *deferred_commit;
++	u32 wb_mild_tear_threshold;
++	u32 wb_severe_tear_threshold;
++
+ 	unsigned int num_planes;
+ 	struct drm_plane *planes[MAX_PLANES];
+ 
+@@ -1519,6 +1528,7 @@ void __msm_fence_worker(struct work_struct *work);
+ 		(_cb)->func = _func;                         \
+ 	} while (0)
+ 
++void msm_flush_deferred_commit(struct drm_device *dev);
+ struct drm_atomic_state *msm_atomic_state_alloc(struct drm_device *dev);
+ void msm_atomic_state_clear(struct drm_atomic_state *state);
+ void msm_atomic_state_free(struct drm_atomic_state *state);
+diff --git a/msm/sde/sde_connector.c b/msm/sde/sde_connector.c
+index 2d7d306..7173a54 100644
+--- a/msm/sde/sde_connector.c
++++ b/msm/sde/sde_connector.c
+@@ -10,6 +10,7 @@
+ #include <linux/vmalloc.h>
+ #include "sde_kms.h"
+ #include "sde_connector.h"
++#include "sde_wb.h"
+ #include "sde_encoder.h"
+ #include "sde_fence.h"
+ #include "msm_cooling_device.h"
+@@ -66,6 +67,10 @@ static const struct drm_prop_enum_list e_topology_control[] = {
+ 	{SDE_RM_TOPCTL_DNSC_BLUR,	"dnsc_blur"},
+ 	{SDE_RM_TOPCTL_CDM,		"cdm"},
+ };
++static const struct drm_prop_enum_list e_wb_cac_state[] = {
++	{WB_CAC_DISABLED, "disabled"},
++	{WB_CAC_ENABLED, "enabled"},
++};
+ static const struct drm_prop_enum_list e_power_mode[] = {
+ 	{SDE_MODE_DPMS_ON,	"ON"},
+ 	{SDE_MODE_DPMS_LP1,	"LP1"},
+@@ -4782,6 +4787,16 @@ static int _sde_connector_install_properties(struct drm_device *dev,
+ 			0x0, 0, AUTOREFRESH_MAX_FRAME_CNT, 0,
+ 			CONNECTOR_PROP_AUTOREFRESH);
+ 
++	if (connector_type == DRM_MODE_CONNECTOR_VIRTUAL)
++		msm_property_install_enum(&c_conn->property_info, "wb_cac",
++				0x0, 0, e_wb_cac_state,
++				ARRAY_SIZE(e_wb_cac_state), 0,
++				CONNECTOR_PROP_WB_CAC);
++	else
++		msm_property_install_range(&c_conn->property_info, "wb_cac",
++				0x0, 0, MSM_COMMIT_WB_CAC_DISABLE, 0,
++				CONNECTOR_PROP_WB_CAC);
++
+ 	c_conn->vrr_caps = display_info->vrr_caps;
+ 	c_conn->dpu_dma_enabled = display_info->dpu_dma_enabled;
+ 
+diff --git a/msm/sde/sde_connector.h b/msm/sde/sde_connector.h
+index 85058d4..a1a1496 100644
+--- a/msm/sde/sde_connector.h
++++ b/msm/sde/sde_connector.h
+@@ -28,6 +28,13 @@
+ #define SDE_CONNECTOR_CUSTOM_WD_TE_FPS_MAX 360
+ 
+ struct sde_connector;
++
++/* Flags used for CAC enabled commit */
++enum sde_connector_wb_cac_commit {
++	MSM_COMMIT_LEFT_CAC_EN = 1,
++	MSM_COMMIT_RIGHT_CAC_EN,
++	MSM_COMMIT_WB_CAC_DISABLE,
++};
+ struct sde_connector_state;
+ 
+ /**
+diff --git a/msm/sde/sde_crtc.c b/msm/sde/sde_crtc.c
+index c41ffc4..5b0f125 100644
+--- a/msm/sde/sde_crtc.c
++++ b/msm/sde/sde_crtc.c
+@@ -1110,7 +1110,16 @@ static ssize_t backlight_timing_show(struct device *device,
+ 			sde_crtc->lineptr.blu_offset[1]);
+ }
+ 
++static ssize_t wb_num_tears_show(struct device *device,
++	struct device_attribute *attr, char *buf)
++{
++	struct sde_crtc *sde_crtc = to_sde_crtc(dev_get_drvdata(device));
++
++	return scnprintf(buf, PAGE_SIZE, "%u\n", sde_crtc->wb_num_tears);
++}
++
+ static DEVICE_ATTR_RO(lineptr_event);
++static DEVICE_ATTR_RO(wb_num_tears);
+ static DEVICE_ATTR_RO(vsync_timing);
+ static DEVICE_ATTR_RO(backlight_timing);
+ static DEVICE_ATTR_RO(vsync_event);
+@@ -1122,6 +1131,7 @@ static struct attribute *sde_crtc_dev_attrs[] = {
+ 	&dev_attr_vsync_event.attr,
+ 	&dev_attr_vsync_timing.attr,
+ 	&dev_attr_lineptr_event.attr,
++	&dev_attr_wb_num_tears.attr,
+ 	&dev_attr_backlight_timing.attr,
+ 	&dev_attr_measured_fps.attr,
+ 	&dev_attr_fps_periodicity_ms.attr,
+@@ -1356,6 +1366,16 @@ static void _sde_crtc_setup_blend_cfg(struct sde_crtc_mixer *mixer,
+ 	blend_op = SDE_BLEND_FG_ALPHA_FG_CONST | SDE_BLEND_BG_ALPHA_BG_CONST;
+ 	blend_type = sde_plane_get_property(pstate, PLANE_PROP_BLEND_OP);
+ 
++	if (sde_plane_get_property(pstate, PLANE_PROP_COLOR_FILTER) != SDE_SSPP_COLOR_FILTER_NONE) {
++		/*
++		 * Each layer represents one color channel; use constant (0xFF)
++		 * bg alpha so previous layers don't get overwritten. Resulting
++		 * blend function is out.rgb = src.rgb + dest.rgb.
++		 */
++		blend_type = SDE_DRM_BLEND_OP_OPAQUE;
++		bg_alpha = max_alpha;
++	}
++
+ 	SDE_DEBUG("blend_type:0x%x fg_alpha:0x%x bg_alpha:0x%x blend_op:0x%x max_alpha:0x%x\n",
+ 			blend_type, fg_alpha, bg_alpha, blend_op, max_alpha);
+ 
+@@ -2829,6 +2849,16 @@ static void _sde_crtc_swap_mixers_for_right_partial_update(
+ 			sde_crtc->mixers[1].hw_lm->idx - LM_0);
+ }
+ 
++static void _sde_crtc_flush_planes(struct drm_crtc *crtc)
++{
++	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
++	struct sde_hw_ctl *ctl = sde_crtc->mixers->hw_ctl;
++	struct drm_plane *plane;
++
++	drm_atomic_crtc_for_each_plane(plane, crtc)
++		sde_plane_ctl_flush(plane, ctl, true);
++}
++
+ /**
+  * _sde_crtc_blend_setup - configure crtc mixers
+  * @crtc: Pointer to drm crtc structure
+@@ -3909,6 +3939,8 @@ static void sde_crtc_lineptr_cb(void *data, const struct sde_lineptr_info *info)
+ 	struct sde_crtc *sde_crtc = to_sde_crtc((struct drm_crtc *)data);
+ 
+ 	sde_crtc->lineptr = *info;
++	if (info->wb_tear)
++		sde_crtc->wb_num_tears++;
+ 	if (sde_crtc->lineptr_event_sf)
+ 		sysfs_notify_dirent(sde_crtc->lineptr_event_sf);
+ }
+@@ -5786,7 +5818,15 @@ static void _sde_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	if (unlikely(!sde_crtc->num_mixers))
+ 		goto end;
+ 
+-	_sde_crtc_blend_setup(crtc, old_state, true);
++	if (!to_sde_crtc_state(crtc->state)->cac_skip_hw_setup)
++		_sde_crtc_blend_setup(crtc, old_state, true);
++	else {
++		/*
++		 * No need to reconfigure crtc mixers, but make sure that the
++		 * pending flush mask includes all planes.
++		 */
++		_sde_crtc_flush_planes(crtc);
++	}
+ 
+ 	if (sde_kms_is_cp_operation_allowed(sde_kms)) {
+ 		if (IS_DISP_OP_HFI(disp_op)) {
+@@ -6617,6 +6657,7 @@ static struct drm_crtc_state *sde_crtc_duplicate_state(struct drm_crtc *crtc)
+ 			old_cstate, cstate,
+ 			&cstate->property_state, cstate->property_values);
+ 	mutex_unlock(&sde_crtc->property_info.property_lock);
++	cstate->cac_skip_hw_setup = false;
+ 	sde_cp_duplicate_state_info(&old_cstate->base, &cstate->base);
+ 
+ 	/* duplicate base helper */
+diff --git a/msm/sde/sde_crtc.h b/msm/sde/sde_crtc.h
+index fad8e14..33ab0f4 100644
+--- a/msm/sde/sde_crtc.h
++++ b/msm/sde/sde_crtc.h
+@@ -600,6 +600,7 @@ struct sde_crtc {
+ 	ktime_t vblank_cb_time;
+ 	ktime_t vblank_last_cb_time;
+ 	struct sde_lineptr_info lineptr;
++	u32 wb_num_tears;
+ 	struct kernfs_node *lineptr_event_sf;
+ 	struct drm_property *timing_property[CRTC_TIMING_PROP_COUNT];
+ 	ktime_t retire_frame_event_time;
+@@ -792,6 +793,7 @@ struct sde_crtc_state {
+ 	int num_connectors;
+ 	struct sde_rsc_client *rsc_client;
+ 	bool rsc_update;
++	bool cac_skip_hw_setup;
+ 	bool bw_control;
+ 	bool bw_split_vote;
+ 
+diff --git a/msm/sde/sde_encoder.c b/msm/sde/sde_encoder.c
+index bfda298..58f4251 100644
+--- a/msm/sde/sde_encoder.c
++++ b/msm/sde/sde_encoder.c
+@@ -5128,6 +5128,35 @@ static void sde_encoder_underrun_callback(struct drm_encoder *drm_enc,
+ 	SDE_ATRACE_END("encoder_underrun_callback");
+ }
+ 
++void sde_encoder_trigger_wb_cac(struct drm_device *dev, bool disarm)
++{
++	struct msm_drm_private *priv = dev->dev_private;
++	struct drm_encoder *drm_enc;
++	struct sde_encoder_virt *sde_enc;
++	struct sde_encoder_phys *phys_enc;
++	enum sde_intf_mode if_mode;
++	unsigned int i;
++
++	SDE_ATRACE_BEGIN("encoder_trigger_wb_cac");
++
++	for (i = 0; i < priv->num_encoders; i++) {
++		drm_enc = priv->encoders[i];
++
++		if_mode = sde_encoder_get_intf_mode(drm_enc);
++		if (if_mode != INTF_MODE_WB_BLOCK &&
++				if_mode != INTF_MODE_WB_LINE)
++			continue;
++
++		sde_enc = to_sde_encoder_virt(drm_enc);
++		phys_enc = sde_enc->cur_master;
++		if (phys_enc && phys_enc->enable_state != SDE_ENC_DISABLED &&
++				sde_encoder_phys_wb_cac(phys_enc, disarm))
++			break;
++	}
++
++	SDE_ATRACE_END("encoder_trigger_wb_cac");
++}
++
+ static void sde_encoder_lineptr_callback(struct drm_encoder *drm_enc,
+ 		struct sde_encoder_phys *phy_enc)
+ {
+@@ -5138,6 +5167,8 @@ static void sde_encoder_lineptr_callback(struct drm_encoder *drm_enc,
+ 	struct dsi_display *disp;
+ 	unsigned long lock_flags;
+ 	u64 start, end;
++	struct msm_drm_private *priv = drm_enc->dev->dev_private;
++	bool wb_disarm = false;
+ 	int line, fps;
+ 
+ 	info.time = ktime_get_ns();
+@@ -5157,6 +5188,8 @@ static void sde_encoder_lineptr_callback(struct drm_encoder *drm_enc,
+ 		if (line < info.vtotal / 2)
+ 			line += info.vtotal;
+ 		info.headroom = line - info.vtotal;
++		info.wb_tear = -info.headroom < (int)priv->wb_mild_tear_threshold;
++		wb_disarm = -info.headroom < (int)priv->wb_severe_tear_threshold;
+ 
+ 		if (fps && info.vtotal)
+ 			info.time = (start + end) / 2 +
+@@ -5171,6 +5204,12 @@ static void sde_encoder_lineptr_callback(struct drm_encoder *drm_enc,
+ 		}
+ 	}
+ 
++	sde_encoder_trigger_wb_cac(drm_enc->dev, wb_disarm);
++
++	/* if a deferred writeback CAC commit is pending, trigger it now */
++	if (sde_enc->disp_info.intf_type == DRM_MODE_CONNECTOR_DSI)
++		msm_flush_deferred_commit(drm_enc->dev);
++
+ 	spin_lock_irqsave(&sde_enc->enc_spinlock, lock_flags);
+ 	if (sde_enc->crtc_lineptr_cb)
+ 		sde_enc->crtc_lineptr_cb(sde_enc->crtc_lineptr_cb_data, &info);
+diff --git a/msm/sde/sde_encoder.h b/msm/sde/sde_encoder.h
+index e7b6e7c..cabafa6 100644
+--- a/msm/sde/sde_encoder.h
++++ b/msm/sde/sde_encoder.h
+@@ -507,6 +507,7 @@ struct sde_lineptr_info {
+ 	int headroom;
+ 	u32 blu_duration;
+ 	u32 blu_offset[2];
++	bool wb_tear;
+ };
+ 
+ /**
+@@ -767,6 +768,8 @@ int sde_encoder_hw_fence_error_handle(struct drm_encoder *drm_enc);
+ void sde_encoder_register_vblank_callback(struct drm_encoder *encoder,
+ 		void (*cb)(void *, ktime_t), void *data);
+ 
++void sde_encoder_trigger_wb_cac(struct drm_device *dev, bool disarm);
++
+ void sde_encoder_register_lineptr_callback(struct drm_encoder *encoder,
+ 		void (*cb)(void *, const struct sde_lineptr_info *), void *data);
+ 
+diff --git a/msm/sde/sde_encoder_phys.h b/msm/sde/sde_encoder_phys.h
+index 0401b2c..a8006b7 100644
+--- a/msm/sde/sde_encoder_phys.h
++++ b/msm/sde/sde_encoder_phys.h
+@@ -679,8 +679,14 @@ struct sde_encoder_phys_wb {
+ 	struct sde_hw_wb_sc_cfg sc_cfg;
+ 	struct drm_crtc *crtc;
+ 	u32 prog_line;
++	atomic_t cac_pending;
++	atomic_t cac_kickoff_armed;
++	struct completion cac_kickoff_fired;
++	u8 wb_passes;
+ };
+ 
++bool sde_encoder_phys_wb_cac(struct sde_encoder_phys *phys_enc, bool disarm);
++
+ /**
+  * struct sde_enc_phys_init_params - initialization parameters for phys encs
+  * @sde_kms:		Pointer to the sde_kms top level
+diff --git a/msm/sde/sde_encoder_phys_wb.c b/msm/sde/sde_encoder_phys_wb.c
+index f6fd0f6..6cad556 100644
+--- a/msm/sde/sde_encoder_phys_wb.c
++++ b/msm/sde/sde_encoder_phys_wb.c
+@@ -16,6 +16,7 @@
+ #include "sde_wb.h"
+ #include "sde_vbif.h"
+ #include "sde_crtc.h"
++#include "sde_plane.h"
+ #include "sde_hw_dnsc_blur.h"
+ #include "sde_trace.h"
+ 
+@@ -1762,8 +1763,8 @@ static int sde_encoder_phys_wb_atomic_check(struct sde_encoder_phys *phys_enc,
+ 	/* bypass check if commit with no framebuffer */
+ 	fb = sde_wb_connector_state_get_output_fb(conn_state);
+ 	if (!fb) {
+-		SDE_ERROR("[enc:%d wb:%d] no out fb\n", DRMID(phys_enc->parent), WBID(wb_enc));
+-		return -EINVAL;
++		SDE_DEBUG("[enc:%d wb:%d] no out fb\n", DRMID(phys_enc->parent), WBID(wb_enc));
++		return 0;
+ 	}
+ 
+ 	rotation_type = sde_connector_get_property(conn_state, CONNECTOR_PROP_WB_ROT_TYPE);
+@@ -2463,6 +2464,16 @@ static void _sde_encoder_phys_wb_frame_done_helper(void *arg, bool frame_error)
+ 	if (phys_enc->enable_state == SDE_ENC_DISABLING && !phys_enc->in_clone_mode)
+ 		goto end;
+ 
++	if (atomic_add_unless(&wb_enc->cac_pending, -1, 0)) {
++		/*
++		 * don't notify upper layer yet if this is the first of two
++		 * writeback passes
++		 */
++		atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
++		atomic_add_unless(&phys_enc->pending_retire_fence_cnt, -1, 0);
++		goto end;
++	}
++
+ 	if (phys_enc->parent_ops.handle_frame_done &&
+ 			atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0)) {
+ 		event |= SDE_ENCODER_FRAME_EVENT_DONE;
+@@ -2874,6 +2885,53 @@ static int _sde_encoder_phys_wb_wait_for_ctl_start(struct sde_encoder_phys *phys
+ 	return rc;
+ }
+ 
++static bool sde_encoder_phys_wb_is_cac_enabled(
++		struct sde_encoder_phys *phys_enc)
++{
++	enum sde_wb_cac_state cac_state = sde_connector_get_property(
++		phys_enc->connector->state, CONNECTOR_PROP_WB_CAC);
++
++	return cac_state == WB_CAC_ENABLED;
++}
++
++/**
++ * _sde_encoder_phys_wb_wait_for_cac - wait until all writeback passes are done
++ * @phys_enc:	Pointer to physical encoder
++ */
++static int _sde_encoder_phys_wb_wait_for_cac(struct sde_encoder_phys *phys_enc)
++{
++	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
++	struct sde_encoder_wait_info wait_info = {0};
++	int rc, pending;
++
++	if (phys_enc->enable_state == SDE_ENC_DISABLED)
++		return -EWOULDBLOCK;
++
++	atomic_set(&phys_enc->pending_ctl_start_cnt, 0);
++
++	/* signal completion if commit with no framebuffer */
++	if (!wb_enc->wb_fb)
++		_sde_encoder_phys_wb_frame_done_helper(wb_enc, false);
++
++	wait_info.wq = &phys_enc->pending_kickoff_wq;
++	wait_info.atomic_cnt = &phys_enc->pending_kickoff_cnt;
++	wait_info.timeout_ms = max_t(u32, wb_enc->wbdone_timeout, phys_enc->kickoff_timeout_ms);
++
++	rc = sde_encoder_helper_wait_for_irq(phys_enc, INTR_IDX_WB_DONE, &wait_info);
++	if (rc == -ETIMEDOUT) {
++		SDE_ERROR("[enc:%d wb:%d] cac kickoff timed out\n",
++				DRMID(phys_enc->parent), WBID(wb_enc));
++		atomic_set(&wb_enc->cac_pending, 0);
++		atomic_set(&wb_enc->cac_kickoff_armed, 0);
++		for (pending = atomic_read(&phys_enc->pending_kickoff_cnt); pending > 0; pending--)
++			_sde_encoder_phys_wb_frame_done_helper(wb_enc, true);
++		complete_all(&wb_enc->cac_kickoff_fired);
++		phys_enc->enable_state = SDE_ENC_ERR_NEEDS_HW_RESET;
++	}
++
++	return rc;
++}
++
+ /**
+  * sde_encoder_phys_wb_wait_for_commit_done - wait until request is committed
+  * @phys_enc:	Pointer to physical encoder
+@@ -2890,6 +2948,11 @@ static int sde_encoder_phys_wb_wait_for_commit_done(struct sde_encoder_phys *phy
+ 		goto end;
+ 	}
+ 
++	if (sde_encoder_phys_wb_is_cac_enabled(phys_enc)) {
++		rc = _sde_encoder_phys_wb_wait_for_cac(phys_enc);
++		goto end;
++	}
++
+ 	/*
+ 	 * WB - wait for ctl-start-irq by default and additionally for
+ 	 * wb-done-irq during timeout or serialize frame-trigger
+@@ -2950,6 +3013,7 @@ static int sde_encoder_phys_wb_prepare_for_kickoff(struct sde_encoder_phys *phys
+ 		struct sde_encoder_kickoff_params *params)
+ {
+ 	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
++	enum msm_disp_op disp_op;
+ 	int ret = 0;
+ 
+ 	phys_enc->frame_trigger_mode = params ?
+@@ -2961,6 +3025,16 @@ static int sde_encoder_phys_wb_prepare_for_kickoff(struct sde_encoder_phys *phys
+ 			atomic_set(&phys_enc->pending_kickoff_cnt, 0);
+ 	}
+ 
++	/* only the rects change between consecutive automatic CAC commits */
++	if (phys_enc->enable_state == SDE_ENC_ENABLED && wb_enc->crtc && wb_enc->wb_fb &&
++			to_sde_crtc_state(wb_enc->crtc->state)->cac_skip_hw_setup) {
++		disp_op = sde_encoder_get_disp_op(phys_enc->parent);
++		if (wb_enc->hw_wb->ops.setup_roi[disp_op])
++			wb_enc->hw_wb->ops.setup_roi[disp_op](wb_enc->hw_wb, &wb_enc->wb_cfg);
++		_sde_encoder_phys_wb_update_flush(phys_enc);
++		return ret;
++	}
++
+ 	/* cache the framebuffer/aspace for cleanup later */
+ 	wb_enc->old_fb = wb_enc->wb_fb;
+ 	wb_enc->old_aspace = wb_enc->wb_aspace;
+@@ -3011,6 +3085,166 @@ static void sde_encoder_phys_wb_trigger_flush(struct sde_encoder_phys *phys_enc)
+ 	sde_encoder_helper_trigger_flush(phys_enc);
+ }
+ 
++/**
++ * sde_encoder_phys_wb_adjust_cac_offsets - modify SSPP and writeback
++ * registers to switch to the other eye during CAC
++ * @phys_enc:	pointer to the physical encoder
++ */
++static void sde_encoder_phys_wb_adjust_cac_offsets(
++		struct sde_encoder_phys *phys_enc)
++{
++	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
++	struct sde_hw_wb *hw_wb = wb_enc->hw_wb;
++	struct drm_plane *plane;
++	int offset, wb_offset;
++	enum msm_disp_op disp_op = sde_encoder_get_disp_op(phys_enc->parent);
++
++	SDE_ATRACE_BEGIN(__func__);
++
++	/*
++	 * roi.h equals half of the actual screen size, so move src_rect of
++	 * all source pipes and out_xy down by that amount to switch to the
++	 * second eye (bottom half of input and output buffers)
++	 */
++	offset = wb_enc->wb_cfg.roi.h;
++
++	/*
++	 * XXX: The UBWC tile size for RGBA8888 is 16x4, so here we adjust the
++	 * offset to be a multiple of 4. However, for reasons currently unknown,
++	 * if offset % 4 == 1, that offset works fine so we leave it untouched (T81695407)
++	 */
++	wb_offset = ((offset & 3) == 1) ? offset : round_up(offset, 4);
++
++	drm_atomic_crtc_for_each_plane(plane, wb_enc->crtc)
++		sde_plane_adjust_cac_offset(plane, phys_enc->hw_ctl, offset);
++
++	if (hw_wb->ops.adjust_cac_offset[disp_op])
++		hw_wb->ops.adjust_cac_offset[disp_op](hw_wb, &wb_enc->wb_cfg, wb_offset);
++
++	/*
++	 * make sure DPU reads the updates values; we are reusing all hw
++	 * resources across the two passes, so writing the same flush mask
++	 * to the CTL_FLUSH register is sufficient
++	 */
++	sde_encoder_phys_wb_trigger_flush(phys_enc);
++
++	SDE_ATRACE_END(__func__);
++}
++
++/**
++ * sde_encoder_phys_wb_cac_dirty - update plane dirty bits to switch back
++ * to the top half of the screen on the next commit
++ * @phys_enc:	pointer to the physical encoder
++ */
++static void sde_encoder_phys_wb_cac_dirty(
++		struct sde_encoder_phys *phys_enc)
++{
++	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
++	struct sde_crtc_state *cstate = to_sde_crtc_state(wb_enc->crtc->state);
++	struct drm_plane *plane;
++
++	SDE_ATRACE_BEGIN(__func__);
++
++	drm_atomic_crtc_for_each_plane(plane, wb_enc->crtc)
++		sde_plane_update_dirty_bits(plane, SDE_PLANE_DIRTY_RECTS);
++
++	/* skip redundant programming when rerunning the same commit */
++	cstate->cac_skip_hw_setup = true;
++
++	SDE_ATRACE_END(__func__);
++}
++
++/**
++ * sde_encoder_phys_wb_cac - chromatic aberration correction processing
++ *
++ * Due to the limited number of scaling pipes available, CAC is performed
++ * one eye at a time via writeback. Userspace configures input layers and
++ * the mixer resolution only for the top half of the screen, and this
++ * function handles reconfiguration and kicks off the second pass.
++ *
++ * @phys_enc:	pointer to the physical encoder
++ * @disarm:	disarm writeback for this frame
++ */
++bool sde_encoder_phys_wb_cac(struct sde_encoder_phys *phys_enc, bool disarm)
++{
++	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
++	bool fired = false;
++
++	/* Drop out now if CAC hasn't been armed yet */
++	if (!atomic_xchg(&wb_enc->cac_kickoff_armed, 0))
++		goto end;
++
++	/* Signal completion immediately if skipping writeback */
++	if (disarm) {
++		_sde_encoder_phys_wb_frame_done_helper(wb_enc, false);
++		goto end;
++	}
++	atomic_inc(&wb_enc->cac_pending);
++
++	SDE_ATRACE_BEGIN("trigger_start_1");
++	sde_encoder_helper_trigger_start(phys_enc); /* first pass */
++	SDE_ATRACE_END("trigger_start_1");
++
++	if (wb_enc->wb_passes == 2) {
++		/*
++		 * Portrait display, use two pass writeback
++		 *
++		 * Increment the pending counts to wait for both wb passes to
++		 * complete, but only invoke the frame_done callback after the last
++		 * one (see _sde_encoder_phys_wb_frame_done_helper).
++		 */
++		atomic_inc(&phys_enc->pending_retire_fence_cnt);
++		atomic_inc(&phys_enc->pending_kickoff_cnt);
++
++		/*
++		 * DPU registers are double buffered, so we can update the DPU
++		 * programming for the next pass as soon as the first one begins,
++		 * without waiting for it to complete; this avoids a brief delay
++		 * between the two passes.
++		 */
++
++		sde_encoder_phys_wb_adjust_cac_offsets(phys_enc);
++		sde_encoder_phys_wb_cac_dirty(phys_enc);
++		/* posted start: queue the second pass ahead of time */
++		SDE_ATRACE_BEGIN("trigger_start_2");
++		sde_encoder_helper_trigger_start(phys_enc);
++		SDE_ATRACE_END("trigger_start_2");
++	}
++
++	fired = true;
++
++end:
++	complete_all(&wb_enc->cac_kickoff_fired);
++	return fired;
++}
++
++/**
++ * sde_encoder_phys_wb_trigger_start - trigger start of the wb control path
++ * @phys_enc:	Pointer to physical encoder
++ */
++static void sde_encoder_phys_wb_trigger_start(struct sde_encoder_phys *phys_enc)
++{
++	struct sde_encoder_phys_wb *wb_enc = to_sde_encoder_phys_wb(phys_enc);
++	const int wb_timeout = msecs_to_jiffies(17) + 1;
++	static int kickoff_timeouts;
++
++	SDE_ATRACE_BEGIN("sde_encoder_phys_wb_trigger_start");
++	if (!sde_encoder_phys_wb_is_cac_enabled(phys_enc))
++		sde_encoder_helper_trigger_start(phys_enc);
++	else if (phys_enc->enable_state == SDE_ENC_ENABLED) {
++		reinit_completion(&wb_enc->cac_kickoff_fired);
++
++		atomic_set(&wb_enc->cac_kickoff_armed, 1);
++
++		if (!wait_for_completion_timeout(&wb_enc->cac_kickoff_fired,
++				wb_timeout)) {
++			atomic_set(&wb_enc->cac_kickoff_armed, 0);
++			SDE_ATRACE_INT("kickoff_timeouts", kickoff_timeouts++);
++		}
++	}
++	SDE_ATRACE_END("sde_encoder_phys_wb_trigger_start");
++}
++
+ /**
+  * _sde_encoder_phys_wb_init_internal_fb - create fb for internal commit
+  * @wb_enc:		Pointer to writeback encoder
+@@ -3181,6 +3415,8 @@ static void sde_encoder_phys_wb_disable(struct sde_encoder_phys *phys_enc)
+ 	int i;
+ 	enum msm_disp_op disp_op = sde_encoder_get_disp_op(phys_enc->parent);
+ 
++	atomic_set(&wb_enc->cac_kickoff_armed, 0);
++
+ 	if (phys_enc->enable_state == SDE_ENC_DISABLED) {
+ 		SDE_ERROR("[enc:%d wb:%d] encoder is already disabled\n",
+ 				DRMID(phys_enc->parent), WBID(wb_enc));
+@@ -3384,7 +3620,7 @@ static void sde_encoder_phys_wb_init_ops(struct sde_encoder_phys_ops *ops)
+ 	ops->wait_for_tx_complete = sde_encoder_phys_wb_wait_for_tx_complete;
+ 	ops->prepare_for_kickoff = sde_encoder_phys_wb_prepare_for_kickoff;
+ 	ops->trigger_flush = sde_encoder_phys_wb_trigger_flush;
+-	ops->trigger_start = sde_encoder_helper_trigger_start;
++	ops->trigger_start = sde_encoder_phys_wb_trigger_start;
+ 	ops->hw_reset = sde_encoder_helper_hw_reset;
+ 	ops->irq_control = sde_encoder_phys_wb_irq_ctrl;
+ 	ops->add_to_minidump = sde_encoder_phys_wb_add_enc_to_minidump;
+@@ -3403,6 +3639,7 @@ struct sde_encoder_phys *sde_encoder_phys_wb_init(struct sde_enc_phys_init_param
+ 	const struct sde_wb_cfg *wb_cfg;
+ 	struct sde_hw_mdp *hw_mdp;
+ 	struct sde_encoder_irq *irq;
++	u32 wb_passes = 1;
+ 	int ret = 0, i;
+ 
+ 	SDE_DEBUG("\n");
+@@ -3443,6 +3680,12 @@ struct sde_encoder_phys *sde_encoder_phys_wb_init(struct sde_enc_phys_init_param
+ 	}
+ 	phys_enc->hw_mdptop = hw_mdp;
+ 
++	of_property_read_u32(p->sde_kms->dev->dev->of_node, "qcom,sde-wb-passes", &wb_passes);
++	wb_enc->wb_passes = (u8)wb_passes;
++	atomic_set(&wb_enc->cac_pending, 0);
++	atomic_set(&wb_enc->cac_kickoff_armed, 0);
++	init_completion(&wb_enc->cac_kickoff_fired);
++
+ 	/**
+ 	 * hw_wb resource permanently assigned to this encoder
+ 	 * Other resources allocated at atomic commit time by use case
+diff --git a/msm/sde/sde_hw_sspp.c b/msm/sde/sde_hw_sspp.c
+index 327c595..7b39076 100644
+--- a/msm/sde/sde_hw_sspp.c
++++ b/msm/sde/sde_hw_sspp.c
+@@ -1619,6 +1619,36 @@ static void sde_hw_sspp_setup_img_size(struct sde_hw_pipe *ctx,
+ 	SDE_REG_WRITE(&ctx->hw, SSPP_SRC_IMG_SIZE + idx, img_size);
+ }
+ 
++static void sde_hw_sspp_adjust_cac_offset(struct sde_hw_pipe *ctx,
++		struct sde_hw_pipe_cfg *cfg,
++		int offset)
++{
++	struct sde_hw_blk_reg_map *c = &ctx->hw;
++	u32 src_y, dst_y;
++	u32 idx;
++
++	if (sspp_subblk_offset(ctx, SDE_SSPP_SRC, &idx) || !cfg)
++		return;
++
++	if ((cfg->src_rect.y + cfg->src_rect.h > offset) ||
++			(cfg->dst_rect.y + cfg->dst_rect.h > offset))
++		return;
++
++	/*
++	 * Src and dst rects for the two eyes are symmetrical about the
++	 * vertical axis of the mid-lens coordinate system (y=offset line
++	 * here).
++	 */
++	src_y = 2 * offset - (cfg->src_rect.y + cfg->src_rect.h);
++	dst_y = offset - (cfg->dst_rect.y + cfg->dst_rect.h);
++
++	if (src_y + cfg->src_rect.h > cfg->layout.height)
++		return;
++
++	SDE_REG_WRITE(c, SSPP_SRC_XY + idx, (src_y << 16) | cfg->src_rect.x);
++	SDE_REG_WRITE(c, SSPP_OUT_XY + idx, (dst_y << 16) | cfg->dst_rect.x);
++}
++
+ static void _setup_layer_ops(struct sde_hw_pipe *c,
+ 		unsigned long features, unsigned long perf_features,
+ 		bool is_virtual_pipe)
+@@ -1628,6 +1658,7 @@ static void _setup_layer_ops(struct sde_hw_pipe *c,
+ 	if (test_bit(SDE_SSPP_SRC, &features)) {
+ 		c->ops.setup_format[MSM_DISP_OP_HWIO] = sde_hw_sspp_setup_format;
+ 		c->ops.setup_rects[MSM_DISP_OP_HWIO] = sde_hw_sspp_setup_rects;
++		c->ops.adjust_cac_offset[MSM_DISP_OP_HWIO] = sde_hw_sspp_adjust_cac_offset;
+ 		c->ops.setup_sourceaddress[MSM_DISP_OP_HWIO] = sde_hw_sspp_setup_sourceaddress;
+ 		c->ops.get_sourceaddress[MSM_DISP_OP_HWIO] = sde_hw_sspp_get_source_addr;
+ 		c->ops.setup_solidfill[MSM_DISP_OP_HWIO] = sde_hw_sspp_setup_solidfill;
+diff --git a/msm/sde/sde_hw_sspp.h b/msm/sde/sde_hw_sspp.h
+index defc73a..b3cde49 100644
+--- a/msm/sde/sde_hw_sspp.h
++++ b/msm/sde/sde_hw_sspp.h
+@@ -17,6 +17,13 @@
+ 
+ struct sde_hw_pipe;
+ 
++enum sde_sspp_color_filter {
++	SDE_SSPP_COLOR_FILTER_NONE = 0,
++	SDE_SSPP_COLOR_FILTER_R,
++	SDE_SSPP_COLOR_FILTER_G,
++	SDE_SSPP_COLOR_FILTER_B,
++};
++
+ /**
+  * Flags
+  */
+@@ -418,6 +425,12 @@ struct sde_hw_sspp_ops {
+ 			struct sde_hw_pipe_cfg *cfg,
+ 			enum sde_sspp_multirect_index index);
+ 
++	/**
++	 * adjust_cac_offset - update pipe src ROI for writeback CAC
++	 */
++	void (*adjust_cac_offset[MSM_DISP_OP_MAX])(struct sde_hw_pipe *ctx,
++			struct sde_hw_pipe_cfg *cfg, int offset);
++
+ 	/**
+ 	 * reg_dma_setup_pe - setup pipe pixel extension
+ 	 * @buf: defines structure for reg dma ops on the reg dma buffer.
+diff --git a/msm/sde/sde_hw_wb.c b/msm/sde/sde_hw_wb.c
+index cf9c6ab..9c73a88 100644
+--- a/msm/sde/sde_hw_wb.c
++++ b/msm/sde/sde_hw_wb.c
+@@ -282,6 +282,16 @@ static void sde_hw_wb_roi(struct sde_hw_wb *ctx, struct sde_hw_wb_cfg *wb)
+ 	SDE_REG_WRITE(c, WB_OUT_SIZE, out_size);
+ }
+ 
++static void sde_hw_wb_adjust_cac_offset(struct sde_hw_wb *ctx,
++		struct sde_hw_wb_cfg *wb,
++		int offset)
++{
++	struct sde_hw_blk_reg_map *c = &ctx->hw;
++	u32 out_xy = ((wb->roi.y + offset) << 16) | wb->roi.x;
++
++	SDE_REG_WRITE(c, WB_OUT_XY, out_xy);
++}
++
+ static void sde_hw_wb_crop(struct sde_hw_wb *ctx, struct sde_hw_wb_cfg *wb, bool crop)
+ {
+ 	struct sde_hw_blk_reg_map *c = &ctx->hw;
+@@ -792,6 +802,7 @@ static void _setup_wb_ops(struct sde_hw_wb_ops *ops,
+ 	ops->setup_outformat[MSM_DISP_OP_HWIO] = sde_hw_wb_setup_format;
+ 	ops->setup_qos_lut[MSM_DISP_OP_HWIO] = sde_hw_wb_setup_qos_lut;
+ 	ops->setup_roi[MSM_DISP_OP_HWIO] = sde_hw_wb_roi;
++	ops->adjust_cac_offset[MSM_DISP_OP_HWIO] = sde_hw_wb_adjust_cac_offset;
+ 	ops->get_ubwc_error[MSM_DISP_OP_HWIO] = sde_hw_wb_get_ubwc_error;
+ 	ops->clear_ubwc_error[MSM_DISP_OP_HWIO] = sde_hw_wb_clear_ubwc_error;
+ 
+diff --git a/msm/sde/sde_hw_wb.h b/msm/sde/sde_hw_wb.h
+index ca6f7d7..b51c50b 100644
+--- a/msm/sde/sde_hw_wb.h
++++ b/msm/sde/sde_hw_wb.h
+@@ -125,6 +125,9 @@ struct sde_hw_wb_ops {
+ 	void (*setup_roi[MSM_DISP_OP_MAX])(struct sde_hw_wb *ctx,
+ 		struct sde_hw_wb_cfg *wb);
+ 
++	void (*adjust_cac_offset[MSM_DISP_OP_MAX])(struct sde_hw_wb *ctx,
++		struct sde_hw_wb_cfg *wb, int offset);
++
+ 	void (*setup_crop[MSM_DISP_OP_MAX])(struct sde_hw_wb *ctx,
+ 		struct sde_hw_wb_cfg *wb, bool crop);
+ 
+diff --git a/msm/sde/sde_plane.c b/msm/sde/sde_plane.c
+index 24c5a4a..b996c26 100644
+--- a/msm/sde/sde_plane.c
++++ b/msm/sde/sde_plane.c
+@@ -2233,6 +2233,31 @@ void sde_plane_ctl_flush(struct drm_plane *plane, struct sde_hw_ctl *ctl,
+ 	ctl->ops.update_bitmask_sspp[disp_op](ctl, sde_plane_pipe(plane), set);
+ }
+ 
++void sde_plane_adjust_cac_offset(struct drm_plane *plane,
++		struct sde_hw_ctl *ctl,
++		int offset)
++{
++	struct sde_plane *psde = to_sde_plane(plane);
++	struct sde_hw_pipe *pipe_hw = psde->pipe_hw;
++	enum msm_disp_op disp_op = sde_plane_get_disp_op(plane);
++
++	/* make sure the assigned pipe is included in the flush mask */
++	sde_plane_ctl_flush(plane, ctl, true);
++
++	if (pipe_hw->ops.adjust_cac_offset[disp_op])
++		pipe_hw->ops.adjust_cac_offset[disp_op](pipe_hw,
++			&psde->pipe_cfg,
++			offset);
++}
++
++void sde_plane_update_dirty_bits(struct drm_plane *plane,
++		uint32_t dirty)
++{
++	struct sde_plane_state *pstate = to_sde_plane_state(plane->state);
++
++	pstate->dirty |= dirty;
++}
++
+ static int sde_plane_prepare_fb(struct drm_plane *plane,
+ 		struct drm_plane_state *new_state)
+ {
+@@ -3480,6 +3505,7 @@ static void _sde_plane_map_prop_to_dirty_bits(void)
+ 	plane_prop_array[PLANE_PROP_CSC_V1] =
+ 	plane_prop_array[PLANE_PROP_CSC_DMA_V1] =
+ 	plane_prop_array[PLANE_PROP_INVERSE_PMA] =
++	plane_prop_array[PLANE_PROP_COLOR_FILTER] =
+ 		SDE_PLANE_DIRTY_FORMAT;
+ 
+ 	plane_prop_array[PLANE_PROP_MULTIRECT_MODE] =
+@@ -3831,6 +3857,21 @@ static void _sde_plane_update_format_and_rects(struct sde_plane *psde,
+ 	enum msm_disp_op disp_op;
+ 	bool format_is_yuv;
+ 
++	switch (fmt->unpack_count == 4 ? sde_plane_get_property(pstate, PLANE_PROP_COLOR_FILTER) :
++			SDE_SSPP_COLOR_FILTER_NONE) {
++	case SDE_SSPP_COLOR_FILTER_R:
++		color_mask = SDE_COLOR_MASK_RED;
++		break;
++	case SDE_SSPP_COLOR_FILTER_G:
++		color_mask = SDE_COLOR_MASK_GREEN;
++		break;
++	case SDE_SSPP_COLOR_FILTER_B:
++		color_mask = SDE_COLOR_MASK_BLUE;
++		break;
++	default:
++		break;
++	}
++
+ 	SDE_DEBUG_PLANE(psde, "rotation 0x%X\n", pstate->rotation);
+ 	if (pstate->rotation & DRM_MODE_REFLECT_X)
+ 		src_flags |= SDE_SSPP_FLIP_LR;
+@@ -3914,6 +3955,25 @@ static void _sde_plane_update_sharpening(struct sde_plane *psde)
+ 				&psde->sharp_cfg);
+ }
+ 
++/**
++ * _sde_plane_update_roi_cac_fast_path - update state between two automatic
++ * writeback CAC commits
++ * @plane: pointer to drm plane
++ */
++static void _sde_plane_update_roi_cac_fast_path(struct drm_plane *plane)
++{
++	struct sde_plane *psde = to_sde_plane(plane);
++	struct drm_plane_state *state = plane->state;
++	struct sde_plane_state *pstate = to_sde_plane_state(state);
++	enum msm_disp_op disp_op = sde_plane_get_disp_op(plane);
++
++	if (psde->pipe_hw->ops.setup_rects[disp_op] &&
++			!(psde->color_fill & SDE_PLANE_COLOR_FILL_FLAG))
++		psde->pipe_hw->ops.setup_rects[disp_op](psde->pipe_hw,
++				&psde->pipe_cfg,
++				pstate->multirect_index);
++}
++
+ static void _sde_plane_update_properties(struct drm_plane *plane,
+ 	struct drm_crtc *crtc, struct drm_framebuffer *fb)
+ {
+@@ -4129,6 +4189,12 @@ static int sde_plane_sspp_atomic_update(struct drm_plane *plane,
+ 	_sde_plane_sspp_atomic_check_mode_changed(psde, state,
+ 								old_state);
+ 
++	if ((pstate->dirty & SDE_PLANE_DIRTY_RECTS) &&
++			to_sde_crtc_state(crtc->state)->cac_skip_hw_setup) {
++		_sde_plane_update_roi_cac_fast_path(plane);
++		return 0;
++	}
++
+ 	/* re-program the output rects always if partial update roi changed */
+ 	if (sde_crtc_is_crtc_roi_dirty(crtc->state))
+ 		pstate->dirty |= SDE_PLANE_DIRTY_RECTS;
+@@ -4799,6 +4865,12 @@ static void _sde_plane_install_properties(struct drm_plane *plane,
+ 		{SDE_CAC_LOOPBACK_UNPACK, "cac_loopback_unpack"},
+ 		{SDE_CAC_LOOPBACK_FETCH, "cac_loopback_fetch"},
+ 	};
++	static const struct drm_prop_enum_list e_color_filter[] = {
++		{SDE_SSPP_COLOR_FILTER_NONE, "none"},
++		{SDE_SSPP_COLOR_FILTER_R, "red"},
++		{SDE_SSPP_COLOR_FILTER_G, "green"},
++		{SDE_SSPP_COLOR_FILTER_B, "blue"}
++	};
+ 	static const struct drm_prop_enum_list e_color_mask[] = {
+ 		{C0_G_Y, "green"},
+ 		{C1_B_Cb, "blue"},
+@@ -4885,6 +4957,10 @@ static void _sde_plane_install_properties(struct drm_plane *plane,
+ 	msm_property_install_enum(&psde->property_info, "blend_op", 0x0, 0,
+ 		e_blend_op, ARRAY_SIZE(e_blend_op), 0, PLANE_PROP_BLEND_OP);
+ 
++	msm_property_install_enum(&psde->property_info, "color_filter",
++		0x0, 0, e_color_filter, ARRAY_SIZE(e_color_filter), 0,
++		PLANE_PROP_COLOR_FILTER);
++
+ 	msm_property_install_enum(&psde->property_info, "src_config", 0x0, 1,
+ 		e_src_config, ARRAY_SIZE(e_src_config), 0,
+ 		PLANE_PROP_SRC_CONFIG);
+diff --git a/msm/sde/sde_plane.h b/msm/sde/sde_plane.h
+index bcfb721..b1c9d72 100644
+--- a/msm/sde/sde_plane.h
++++ b/msm/sde/sde_plane.h
+@@ -378,6 +378,11 @@ bool is_sde_plane_virtual(struct drm_plane *plane);
+ void sde_plane_ctl_flush(struct drm_plane *plane, struct sde_hw_ctl *ctl,
+ 		bool set);
+ 
++void sde_plane_adjust_cac_offset(struct drm_plane *plane,
++		struct sde_hw_ctl *ctl, int offset);
++
++void sde_plane_update_dirty_bits(struct drm_plane *plane, uint32_t dirty);
++
+ /**
+  * sde_plane_restore - restore hw state if previously power collapsed
+  * @plane: Pointer to drm plane structure
+diff --git a/msm/sde/sde_wb.h b/msm/sde/sde_wb.h
+index 459723e..f6f324a 100644
+--- a/msm/sde/sde_wb.h
++++ b/msm/sde/sde_wb.h
+@@ -14,6 +14,11 @@
+ #include "sde_connector.h"
+ #include "hfi_props.h"
+ 
++enum sde_wb_cac_state {
++	WB_CAC_DISABLED,
++	WB_CAC_ENABLED,
++};
++
+ /**
+  * struct sde_wb_device - Writeback device context
+  * @drm_dev:		Pointer to controlling DRM device

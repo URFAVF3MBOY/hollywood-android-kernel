@@ -12,6 +12,9 @@ for d in /dev/sd*; do
     *) blockdev --setro $d ;;
   esac
 done
+z=$(cat /sys/class/zram-control/hot_add)
+echo lz4 > /sys/block/zram$z/comp_algorithm
+echo 4G > /sys/block/zram$z/disksize
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts
 mount -t configfs configfs /sys/kernel/config

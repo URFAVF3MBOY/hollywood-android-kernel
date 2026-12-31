@@ -1,3 +1,32 @@
 config HOLLYWOOD
 	bool "Quest 2 drivers"
 	depends on THERMAL_OF && PWM && HWMON && POWER_SUPPLY
+	depends on DRM
+	select DRM_KMS_HELPER
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DP_HELPER
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_MIPI_DSI
+	select DRM_PANEL
+	select QCOM_MDT_LOADER
+	select SYNC_FILE
+	select REGMAP_MMIO
+	select RELAY
+	select VIDEOMODE_HELPERS
+
+config SPECTRA_CAMERA
+	bool "Quest 2 cameras"
+	depends on HOLLYWOOD && VIDEO_DEV && MEDIA_CONTROLLER && VIDEO_V4L2_SUBDEV_API
+
+config SPECTRA_CAMERA_LOG_ERROR
+	def_bool SPECTRA_CAMERA
+
+config SPECTRA_CAMERA_LOG_WARN
+	def_bool SPECTRA_CAMERA
+
+config SPECTRA_CAMERA_LOG_INFO
+	def_bool SPECTRA_CAMERA
+
+config NUM_ATTACHED_CAMERAS
+	int
+	default 4

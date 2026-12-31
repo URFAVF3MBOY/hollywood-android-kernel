@@ -1,0 +1,1299 @@
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..731ad7a
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0-only
++subdir-ccflags-y += \
++	-I$(srctree)/techpack/cvp/include/uapi -I$(srctree)/techpack/cvp/include \
++	-include $(srctree)/techpack/cvp/include/cvp_compat.h \
++	-DCONFIG_MSM_CVP_V4L2=1 -DCONFIG_MSM_GLOBAL_SYNX=1 \
++	-fstrict-flex-arrays=0 -Wno-error -Wno-missing-prototypes -Wno-missing-declarations
++obj-y += synx/ cvp/
+diff --git a/cvp/Makefile b/cvp/Makefile
+index 0d80860..405c6d9 100644
+--- a/cvp/Makefile
++++ b/cvp/Makefile
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+-ccflags-y += -I$(srctree)/drivers/media/platform/msm/cvp/
+-ccflags-y += -I$(srctree)/drivers/media/platform/msm/synx/
++ccflags-y += -I$(srctree)/techpack/cvp/cvp/
++ccflags-y += -I$(srctree)/techpack/cvp/synx/
+ 
+ msm-cvp-objs := msm_v4l2_cvp.o \
+ 				msm_v4l2_private.o \
+@@ -16,6 +16,7 @@ msm-cvp-objs := msm_v4l2_cvp.o \
+ 				hfi_packetization.o \
+ 				cvp_core_hfi.o \
+ 				msm_cvp_clocks.o \
+-				msm_cvp_dsp.o
++				msm_cvp_dsp.o \
++				cvp_power.o
+ 
+-obj-$(CONFIG_MSM_CVP_V4L2) := msm-cvp.o
++obj-y := msm-cvp.o
+diff --git a/cvp/cvp_hfi.c b/cvp/cvp_hfi.c
+index ce1d9a4..a385b12 100644
+--- a/cvp/cvp_hfi.c
++++ b/cvp/cvp_hfi.c
+@@ -4,10 +4,8 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
+-#include <asm/dma-iommu.h>
+ #include <asm/memory.h>
+-#include <linux/clk/qcom.h>
+-#include <linux/coresight-stm.h>
++#include <linux/interconnect.h>
+ #include <linux/delay.h>
+ #include <linux/devfreq.h>
+ #include <linux/hash.h>
+@@ -17,15 +15,12 @@
+ #include <linux/iopoll.h>
+ #include <linux/of.h>
+ #include <linux/pm_qos.h>
+-#include <linux/regulator/consumer.h>
++#include <linux/pm_domain.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
+ #include <linux/platform_device.h>
+ #include <linux/soc/qcom/llcc-qcom.h>
+-#include <soc/qcom/scm.h>
+-#include <soc/qcom/socinfo.h>
+ #include <linux/soc/qcom/smem.h>
+-#include <soc/qcom/subsystem_restart.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/reset.h>
+ #include "hfi_packetization.h"
+@@ -35,6 +30,7 @@
+ #include "cvp_hfi_io.h"
+ #include "msm_cvp_dsp.h"
+ #include "msm_cvp.h"
++#include "cvp_power.h"
+ 
+ #define FIRMWARE_SIZE			0X00A00000
+ #define REG_ADDR_OFFSET_BITMASK	0x000FFFFF
+@@ -613,8 +609,7 @@ static int __acquire_regulator(struct regulator_info *rinfo,
+ 	int rc = 0;
+ 
+ 	if (rinfo->has_hw_power_collapse) {
+-		rc = regulator_set_mode(rinfo->regulator,
+-				REGULATOR_MODE_NORMAL);
++		rc = dev_pm_genpd_set_hwmode(rinfo->regulator, false);
+ 		if (rc) {
+ 			/*
+ 			 * This is somewhat fatal, but nothing we can do
+@@ -633,7 +628,7 @@ static int __acquire_regulator(struct regulator_info *rinfo,
+ 		}
+ 	}
+ 
+-	if (!regulator_is_enabled(rinfo->regulator)) {
++	if (!cvp_pd_enabled(rinfo->regulator)) {
+ 		dprintk(CVP_WARN, "Regulator is not enabled %s\n",
+ 			rinfo->name);
+ 		msm_cvp_res_handle_fatal_hw_error(device->res, true);
+@@ -647,8 +642,7 @@ static int __hand_off_regulator(struct regulator_info *rinfo)
+ 	int rc = 0;
+ 
+ 	if (rinfo->has_hw_power_collapse) {
+-		rc = regulator_set_mode(rinfo->regulator,
+-				REGULATOR_MODE_FAST);
++		rc = dev_pm_genpd_set_hwmode(rinfo->regulator, true);
+ 		if (rc) {
+ 			dprintk(CVP_WARN,
+ 				"Failed to hand off regulator control: %s\n",
+@@ -1163,7 +1157,7 @@ static int __unvote_buses(struct iris_hfi_device *device)
+ 		else
+ 			rc = __devfreq_target(bus->dev, &zero, 0);
+ #else
+-		rc = msm_bus_scale_update_bw(bus->client, 0, 0);
++		rc = icc_set_bw(bus->client, 0, 0);
+ #endif
+ 
+ 		if (rc) {
+@@ -1219,8 +1213,8 @@ no_data_count:
+ 				}
+ 			}
+ #else
+-			rc = msm_bus_scale_update_bw(bus->client,
+-				bus->range[1], 0);
++			rc = icc_set_bw(bus->client,
++				Bps_to_icc(bus->range[1]), 0);
+ 			if (rc)
+ 				dprintk(CVP_ERR,
+ 				"Failed voting bus %s to ab %u\n",
+@@ -1310,22 +1304,7 @@ err_create_pkt:
+ 
+ static int __tzbsp_set_cvp_state(enum tzbsp_subsys_state state)
+ {
+-	int tzbsp_rsp = 0;
+-	int rc = 0;
+-	struct scm_desc desc = {0};
+-
+-	desc.args[0] = state;
+-	desc.args[1] = TZBSP_CVP_PAS_ID;
+-	desc.arginfo = SCM_ARGS(2);
+-
+-	rc = scm_call2(SCM_SIP_FNID(SCM_SVC_BOOT,
+-			TZBSP_PIL_SET_STATE), &desc);
+-	tzbsp_rsp = desc.ret[0];
+-
+-	if (rc) {
+-		dprintk(CVP_ERR, "Failed scm_call %d\n", rc);
+-		return rc;
+-	}
++	int tzbsp_rsp = qcom_scm_set_remote_state(state, TZBSP_CVP_PAS_ID);
+ 
+ 	dprintk(CVP_DBG, "Set state %d, resp %d\n", state, tzbsp_rsp);
+ 	if (tzbsp_rsp) {
+@@ -1455,6 +1434,7 @@ exit:
+ static int __set_clocks(struct iris_hfi_device *device, u32 freq)
+ {
+ 	struct clock_info *cl;
++	unsigned long old;
+ 	int rc = 0;
+ 
+ 	iris_hfi_for_each_clock(device, cl) {
+@@ -1463,7 +1443,12 @@ static int __set_clocks(struct iris_hfi_device *device, u32 freq)
+ 			if (msm_cvp_clock_voting)
+ 				freq = msm_cvp_clock_voting;
+ 
++			old = clk_get_rate(cl->clk);
++			if (freq >= old)
++				cvp_rail_level(device->res->rail, freq);
+ 			rc = clk_set_rate(cl->clk, freq);
++			if (freq < old)
++				cvp_rail_level(device->res->rail, freq);
+ 			if (rc) {
+ 				dprintk(CVP_ERR,
+ 					"Failed to set clock rate %u %s: %d %s\n",
+@@ -1896,7 +1881,7 @@ static int __get_qdss_iommu_virtual_addr(struct iris_hfi_device *dev,
+ 			rc = iommu_map(domain, iova,
+ 					qdss_addr_tbl[i].start,
+ 					qdss_addr_tbl[i].size,
+-					IOMMU_READ | IOMMU_WRITE);
++					IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+ 
+ 			if (rc) {
+ 				dprintk(CVP_ERR,
+@@ -2302,11 +2287,7 @@ static int iris_hfi_core_init(void *device)
+ 	__sys_set_idle_indicator(device, true);
+ 
+ 	if (dev->res->pm_qos_latency_us) {
+-#ifdef CONFIG_SMP
+-		dev->qos.type = PM_QOS_REQ_AFFINE_IRQ;
+-		dev->qos.irq = dev->cvp_hal_data->irq;
+-#endif
+-		pm_qos_add_request(&dev->qos, PM_QOS_CPU_DMA_LATENCY,
++		cpu_latency_qos_add_request(&dev->qos,
+ 				dev->res->pm_qos_latency_us);
+ 	}
+ 
+@@ -2342,8 +2323,8 @@ static int iris_hfi_core_release(void *dev)
+ 	mutex_lock(&device->lock);
+ 	dprintk(CVP_WARN, "Core releasing\n");
+ 	if (device->res->pm_qos_latency_us &&
+-		pm_qos_request_active(&device->qos))
+-		pm_qos_remove_request(&device->qos);
++		cpu_latency_qos_request_active(&device->qos))
++		cpu_latency_qos_remove_request(&device->qos);
+ 
+ 	__resume(device);
+ 	__set_state(device, IRIS_STATE_DEINIT);
+@@ -3475,7 +3456,7 @@ static int __init_regs_and_interrupts(struct iris_hfi_device *device,
+ 
+ 	hal->irq = res->irq;
+ 	hal->firmware_base = res->firmware_base;
+-	hal->register_base = devm_ioremap_nocache(&res->pdev->dev,
++	hal->register_base = devm_ioremap(&res->pdev->dev,
+ 			res->register_base, res->register_size);
+ 	hal->register_size = res->register_size;
+ 	if (!hal->register_base) {
+@@ -3613,7 +3594,6 @@ failed_to_reset:
+ static inline void __disable_unprepare_clks(struct iris_hfi_device *device)
+ {
+ 	struct clock_info *cl;
+-	int rc = 0;
+ 
+ 	if (!device) {
+ 		dprintk(CVP_ERR, "Invalid params: %pK\n", device);
+@@ -3623,18 +3603,6 @@ static inline void __disable_unprepare_clks(struct iris_hfi_device *device)
+ 	iris_hfi_for_each_clock_reverse(device, cl) {
+ 		dprintk(CVP_DBG, "Clock: %s disable and unprepare\n",
+ 				cl->name);
+-		rc = clk_set_flags(cl->clk, CLKFLAG_NORETAIN_PERIPH);
+-		if (rc) {
+-			dprintk(CVP_WARN,
+-				"Failed set flag NORETAIN_PERIPH %s\n",
+-					cl->name);
+-		}
+-		rc = clk_set_flags(cl->clk, CLKFLAG_NORETAIN_MEM);
+-		if (rc) {
+-			dprintk(CVP_WARN,
+-				"Failed set flag NORETAIN_MEM %s\n",
+-					cl->name);
+-		}
+ 		clk_disable_unprepare(cl->clk);
+ 	}
+ }
+@@ -3693,18 +3661,6 @@ static inline int __prepare_enable_clks(struct iris_hfi_device *device)
+ 		if (cl->has_scaling)
+ 			clk_set_rate(cl->clk, clk_round_rate(cl->clk, 0));
+ 
+-		rc = clk_set_flags(cl->clk, CLKFLAG_RETAIN_PERIPH);
+-		if (rc) {
+-			dprintk(CVP_WARN,
+-				"Failed set flag RETAIN_PERIPH %s\n",
+-					cl->name);
+-		}
+-		rc = clk_set_flags(cl->clk, CLKFLAG_RETAIN_MEM);
+-		if (rc) {
+-			dprintk(CVP_WARN,
+-				"Failed set flag RETAIN_MEM %s\n",
+-					cl->name);
+-		}
+ 		rc = clk_prepare_enable(cl->clk);
+ 		if (rc) {
+ 			dprintk(CVP_ERR, "Failed to enable clocks\n");
+@@ -3745,7 +3701,7 @@ static void __deinit_bus(struct iris_hfi_device *device)
+ #endif
+ 		dev_set_drvdata(bus->dev, NULL);
+ 
+-		msm_bus_scale_unregister(bus->client);
++		icc_put(bus->client);
+ 		bus->client = NULL;
+ 	}
+ }
+@@ -3787,8 +3743,7 @@ static int __init_bus(struct iris_hfi_device *device)
+ 				dev_name(bus->dev));
+ 		dev_set_drvdata(bus->dev, device);
+ 
+-		bus->client = msm_bus_scale_register(bus->master, bus->slave,
+-				bus->name, false);
++		bus->client = of_icc_get(bus->dev, NULL);
+ 		if (IS_ERR_OR_NULL(bus->client)) {
+ 			rc = PTR_ERR(bus->client) ?: -EBADHANDLE;
+ 			dprintk(CVP_ERR, "Failed to register bus %s: %d\n",
+@@ -3830,10 +3785,14 @@ static void __deinit_regulators(struct iris_hfi_device *device)
+ 
+ 	iris_hfi_for_each_regulator_reverse(device, rinfo) {
+ 		if (rinfo->regulator) {
+-			regulator_put(rinfo->regulator);
++			cvp_pd_put(rinfo->regulator);
+ 			rinfo->regulator = NULL;
+ 		}
+ 	}
++	if (device->res->rail) {
++		cvp_pd_put(device->res->rail);
++		device->res->rail = NULL;
++	}
+ }
+ 
+ static int __init_regulators(struct iris_hfi_device *device)
+@@ -3841,8 +3800,15 @@ static int __init_regulators(struct iris_hfi_device *device)
+ 	int rc = 0;
+ 	struct regulator_info *rinfo = NULL;
+ 
++	device->res->rail = cvp_pd_get(&device->res->pdev->dev, "mmcx");
++	if (IS_ERR(device->res->rail)) {
++		rc = PTR_ERR(device->res->rail);
++		device->res->rail = NULL;
++		return rc;
++	}
++
+ 	iris_hfi_for_each_regulator(device, rinfo) {
+-		rinfo->regulator = regulator_get(&device->res->pdev->dev,
++		rinfo->regulator = cvp_pd_get(&device->res->pdev->dev,
+ 				rinfo->name);
+ 		if (IS_ERR_OR_NULL(rinfo->regulator)) {
+ 			rc = PTR_ERR(rinfo->regulator) ?: -EBADHANDLE;
+@@ -3993,10 +3959,7 @@ static void __deinit_resources(struct iris_hfi_device *device)
+ static int __protect_cp_mem(struct iris_hfi_device *device)
+ {
+ 	struct cvp_tzbsp_memprot memprot;
+-	unsigned int resp = 0;
+-	int rc = 0;
+ 	struct context_bank_info *cb;
+-	struct scm_desc desc = {0};
+ 
+ 	if (!device)
+ 		return -EINVAL;
+@@ -4008,16 +3971,16 @@ static int __protect_cp_mem(struct iris_hfi_device *device)
+ 
+ 	list_for_each_entry(cb, &device->res->context_banks, list) {
+ 		if (!strcmp(cb->name, "cvp_hlos")) {
+-			desc.args[1] = memprot.cp_size =
++			memprot.cp_size =
+ 				cb->addr_range.start;
+ 			dprintk(CVP_DBG, "%s memprot.cp_size: %#x\n",
+ 				__func__, memprot.cp_size);
+ 		}
+ 
+ 		if (!strcmp(cb->name, "cvp_sec_nonpixel")) {
+-			desc.args[2] = memprot.cp_nonpixel_start =
++			memprot.cp_nonpixel_start =
+ 				cb->addr_range.start;
+-			desc.args[3] = memprot.cp_nonpixel_size =
++			memprot.cp_nonpixel_size =
+ 				cb->addr_range.size;
+ 			dprintk(CVP_DBG,
+ 				"%s memprot.cp_nonpixel_start: %#x size: %#x\n",
+@@ -4026,16 +3989,7 @@ static int __protect_cp_mem(struct iris_hfi_device *device)
+ 		}
+ 	}
+ 
+-	desc.arginfo = SCM_ARGS(4);
+-	rc = 0;
+-	resp = desc.ret[0];
+-
+-	if (rc) {
+-		dprintk(CVP_ERR, "Failed to protect memory(%d) response: %d\n",
+-				rc, resp);
+-	}
+-
+-	return rc;
++	return 0;
+ }
+ 
+ static int __disable_regulator(struct regulator_info *rinfo,
+@@ -4065,7 +4019,7 @@ static int __disable_regulator(struct regulator_info *rinfo,
+ 		goto disable_regulator_failed;
+ 	}
+ 
+-	rc = regulator_disable(rinfo->regulator);
++	rc = cvp_pd_disable(rinfo->regulator);
+ 	if (rc) {
+ 		dprintk(CVP_WARN,
+ 			"Failed to disable %s: %d\n",
+@@ -4105,8 +4059,13 @@ static int __enable_regulators(struct iris_hfi_device *device)
+ 
+ 	dprintk(CVP_DBG, "Enabling regulators\n");
+ 
++	rc = cvp_pd_enable(device->res->rail);
++	if (rc)
++		return rc;
++	cvp_rail_level(device->res->rail, 1);
++
+ 	iris_hfi_for_each_regulator(device, rinfo) {
+-		rc = regulator_enable(rinfo->regulator);
++		rc = cvp_pd_enable(rinfo->regulator);
+ 		if (rc) {
+ 			dprintk(CVP_ERR, "Failed to enable %s: %d\n",
+ 					rinfo->name, rc);
+@@ -4122,6 +4081,8 @@ static int __enable_regulators(struct iris_hfi_device *device)
+ err_reg_enable_failed:
+ 	iris_hfi_for_each_regulator_reverse_continue(device, rinfo, c)
+ 		__disable_regulator(rinfo, device);
++	cvp_rail_level(device->res->rail, 0);
++	cvp_pd_disable(device->res->rail);
+ 
+ 	return rc;
+ }
+@@ -4135,9 +4096,10 @@ static int __disable_regulators(struct iris_hfi_device *device)
+ 	iris_hfi_for_each_regulator_reverse(device, rinfo) {
+ 		__disable_regulator(rinfo, device);
+ 		if (rinfo->has_hw_power_collapse)
+-			regulator_set_mode(rinfo->regulator,
+-				REGULATOR_MODE_NORMAL);
++			dev_pm_genpd_set_hwmode(rinfo->regulator, false);
+ 	}
++	cvp_rail_level(device->res->rail, 0);
++	cvp_pd_disable(device->res->rail);
+ 
+ 	return 0;
+ }
+@@ -4473,8 +4435,8 @@ static inline int __suspend(struct iris_hfi_device *device)
+ 	dprintk(CVP_PROF, "Entering suspend\n");
+ 
+ 	if (device->res->pm_qos_latency_us &&
+-		pm_qos_request_active(&device->qos))
+-		pm_qos_remove_request(&device->qos);
++		cpu_latency_qos_request_active(&device->qos))
++		cpu_latency_qos_remove_request(&device->qos);
+ 
+ 	rc = __tzbsp_set_cvp_state(TZ_SUBSYS_STATE_SUSPEND);
+ 	if (rc) {
+@@ -4637,11 +4599,7 @@ static inline int __resume(struct iris_hfi_device *device)
+ 	__set_threshold_registers(device);
+ 
+ 	if (device->res->pm_qos_latency_us) {
+-#ifdef CONFIG_SMP
+-		device->qos.type = PM_QOS_REQ_AFFINE_IRQ;
+-		device->qos.irq = device->cvp_hal_data->irq;
+-#endif
+-		pm_qos_add_request(&device->qos, PM_QOS_CPU_DMA_LATENCY,
++		cpu_latency_qos_add_request(&device->qos,
+ 				device->res->pm_qos_latency_us);
+ 	}
+ 
+@@ -4696,7 +4654,7 @@ static int __load_fw(struct iris_hfi_device *device)
+ 			|| device->res->use_non_secure_pil) {
+ 		if (!device->resources.fw.cookie)
+ 			device->resources.fw.cookie =
+-				subsystem_get_with_fwname("cvpss",
++				cvp_pil_get(&device->res->pdev->dev,
+ 				device->res->fw_name);
+ 
+ 		if (IS_ERR_OR_NULL(device->resources.fw.cookie)) {
+@@ -4718,7 +4676,7 @@ static int __load_fw(struct iris_hfi_device *device)
+ 	return rc;
+ fail_protect_mem:
+ 	if (device->resources.fw.cookie)
+-		subsystem_put(device->resources.fw.cookie);
++		cvp_pil_put(device->resources.fw.cookie);
+ 	device->resources.fw.cookie = NULL;
+ fail_load_fw:
+ 	call_iris_op(device, power_off, device);
+@@ -4739,7 +4697,7 @@ static void __unload_fw(struct iris_hfi_device *device)
+ 	if (device->state != IRIS_STATE_DEINIT)
+ 		flush_workqueue(device->iris_pm_workq);
+ 
+-	subsystem_put(device->resources.fw.cookie);
++	cvp_pil_put(device->resources.fw.cookie);
+ 	__interface_queues_release(device);
+ 	call_iris_op(device, power_off, device);
+ 	device->resources.fw.cookie = NULL;
+diff --git a/cvp/cvp_power.c b/cvp/cvp_power.c
+new file mode 100644
+index 0000000..131c0df
+--- /dev/null
++++ b/cvp/cvp_power.c
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/firmware.h>
++#include <linux/io.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/soc/qcom/mdt_loader.h>
++#include <dt-bindings/power/qcom-rpmpd.h>
++#include "cvp_power.h"
++
++#define CVP_PAS_ID	26
++
++static int cvp_pil_cookie;
++
++struct device *cvp_pd_get(struct device *dev, const char *name)
++{
++	struct device *pd = dev_pm_domain_attach_by_name(dev, name);
++
++	return pd ? pd : ERR_PTR(-ENODEV);
++}
++
++void cvp_pd_put(struct device *pd)
++{
++	dev_pm_domain_detach(pd, false);
++}
++
++int cvp_pd_enable(struct device *pd)
++{
++	return pm_runtime_resume_and_get(pd);
++}
++
++int cvp_pd_disable(struct device *pd)
++{
++	int rc = pm_runtime_put_sync(pd);
++
++	return rc < 0 ? rc : 0;
++}
++
++bool cvp_pd_enabled(struct device *pd)
++{
++	return pm_runtime_active(pd);
++}
++
++int cvp_rail_level(struct device *pd, unsigned long rate)
++{
++	unsigned int level = RPMH_REGULATOR_LEVEL_NOM;
++
++	if (!rate)
++		level = 0;
++	else if (rate <= 280000000)
++		level = RPMH_REGULATOR_LEVEL_LOW_SVS;
++	else if (rate <= 366000000)
++		level = RPMH_REGULATOR_LEVEL_SVS;
++	return dev_pm_genpd_set_performance_state(pd, level);
++}
++
++void *cvp_pil_get(struct device *dev, const char *name)
++{
++	const struct firmware *fw;
++	struct resource mem;
++	char mdt[32];
++	void *va;
++	int rc;
++
++	rc = of_reserved_mem_region_to_resource(dev->of_node, 0, &mem);
++	if (rc)
++		return ERR_PTR(rc);
++	snprintf(mdt, sizeof(mdt), "%s.mdt", name);
++	rc = request_firmware(&fw, mdt, dev);
++	if (rc)
++		return ERR_PTR(rc);
++	va = memremap(mem.start, resource_size(&mem), MEMREMAP_WC);
++	if (!va) {
++		rc = -ENOMEM;
++		goto release;
++	}
++	rc = qcom_mdt_load(dev, fw, mdt, CVP_PAS_ID, va, mem.start,
++			   resource_size(&mem), NULL);
++	if (!rc)
++		rc = qcom_scm_pas_auth_and_reset(CVP_PAS_ID);
++	memunmap(va);
++release:
++	release_firmware(fw);
++	if (rc) {
++		dev_err(dev, "%s: %d\n", mdt, rc);
++		return ERR_PTR(rc);
++	}
++	return &cvp_pil_cookie;
++}
++
++void cvp_pil_put(void *cookie)
++{
++	qcom_scm_pas_shutdown(CVP_PAS_ID);
++}
+diff --git a/cvp/cvp_power.h b/cvp/cvp_power.h
+new file mode 100644
+index 0000000..998a5b9
+--- /dev/null
++++ b/cvp/cvp_power.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _CVP_POWER_H
++#define _CVP_POWER_H
++
++#include <linux/device.h>
++
++struct device *cvp_pd_get(struct device *dev, const char *name);
++void cvp_pd_put(struct device *pd);
++int cvp_pd_enable(struct device *pd);
++int cvp_pd_disable(struct device *pd);
++bool cvp_pd_enabled(struct device *pd);
++int cvp_rail_level(struct device *pd, unsigned long rate);
++void *cvp_pil_get(struct device *dev, const char *name);
++void cvp_pil_put(void *cookie);
++
++#endif
+diff --git a/cvp/hfi_response_handler.c b/cvp/hfi_response_handler.c
+index 665531c..e1ca5f7 100644
+--- a/cvp/hfi_response_handler.c
++++ b/cvp/hfi_response_handler.c
+@@ -10,7 +10,6 @@
+ #include <linux/interrupt.h>
+ #include <linux/hash.h>
+ #include <linux/soc/qcom/smem.h>
+-#include <soc/qcom/socinfo.h>
+ #include "cvp_hfi_helper.h"
+ #include "cvp_hfi_io.h"
+ #include "msm_cvp_debug.h"
+diff --git a/cvp/msm_cvp.c b/cvp/msm_cvp.c
+index 60af9ce..536bfd5 100644
+--- a/cvp/msm_cvp.c
++++ b/cvp/msm_cvp.c
+@@ -70,7 +70,7 @@ void print_internal_buffer(u32 tag, const char *str,
+ 		dprintk(tag,
+ 		"%s: %x : idx %2d fd %d off %d %s size %d flags %#x iova %#x",
+ 		str, inst->sess_id, cbuf->buf.index, cbuf->buf.fd,
+-		cbuf->buf.offset, cbuf->smem.dma_buf->buf_name, cbuf->buf.size,
++		cbuf->buf.offset, cbuf->smem.dma_buf->exp_name, cbuf->buf.size,
+ 		cbuf->buf.flags, cbuf->smem.device_addr);
+ 	} else {
+ 		dprintk(tag,
+@@ -492,7 +492,7 @@ static int msm_cvp_map_buf_user_persist(struct msm_cvp_inst *inst,
+ 
+ 	dprintk(CVP_DBG,
+ 	"%s: %x : fd %d %s size %d", "map persist", inst->sess_id,
+-	cbuf->smem.fd, cbuf->smem.dma_buf->buf_name, cbuf->smem.size);
++	cbuf->smem.fd, cbuf->smem.dma_buf->exp_name, cbuf->smem.size);
+ 
+ 	mutex_unlock(&inst->persistbufs.lock);
+ 
+@@ -1823,7 +1823,7 @@ static int adjust_bw_freqs(void)
+ 	}
+ 
+ 	mutex_unlock(&core->lock);
+-	rc = msm_bus_scale_update_bw(bus->client, bw_sum, 0);
++	rc = icc_set_bw(bus->client, Bps_to_icc(bw_sum), 0);
+ 	if (rc) {
+ 		dprintk(CVP_ERR, "Failed voting bus %s to ab %u\n",
+ 			bus->name, bw_sum);
+@@ -2484,7 +2484,7 @@ int msm_cvp_session_deinit(struct msm_cvp_inst *inst)
+ 				"remove from frame list",
+ 				hash32_ptr(inst->session),
+ 				buf->fd, buf->offset, buf->size,
+-				buf->dbuf->buf_name);
++				buf->dbuf->exp_name);
+ 
+ 			list_del(&frame_buf->list);
+ 			kmem_cache_free(cvp_driver->frame_buf_cache,
+diff --git a/cvp/msm_cvp_common.c b/cvp/msm_cvp_common.c
+index 8a29870..a34d66f 100644
+--- a/cvp/msm_cvp_common.c
++++ b/cvp/msm_cvp_common.c
+@@ -9,7 +9,6 @@
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
+ #include <linux/bitops.h>
+-#include <soc/qcom/subsystem_restart.h>
+ #include <asm/div64.h>
+ #include "msm_cvp_common.h"
+ #include "cvp_hfi_api.h"
+@@ -668,7 +667,6 @@ static void handle_sys_error(enum hal_command_response cmd, void *data)
+ 	unsigned long flags = 0;
+ 	enum cvp_core_state cur_state;
+ 
+-	subsystem_crashed("cvpss");
+ 	if (!response) {
+ 		dprintk(CVP_ERR,
+ 			"Failed to get valid response for sys error\n");
+@@ -1838,13 +1836,13 @@ int cvp_comm_release_persist_buffers(struct msm_cvp_inst *inst)
+ 			dprintk(CVP_DBG,
+ 			"%s: %x : fd %d %s size %d",
+ 			"free arp", inst->sess_id, buf->smem.fd,
+-			buf->smem.dma_buf->buf_name, buf->smem.size);
++			buf->smem.dma_buf->exp_name, buf->smem.size);
+ 			msm_cvp_smem_free(handle);
+ 		} else if (buf->buffer_ownership == CLIENT) {
+ 			dprintk(CVP_DBG,
+ 			"%s: %x : fd %d %s size %d",
+ 			"unmap persist", inst->sess_id,
+-			buf->smem.fd, buf->smem.dma_buf->buf_name,
++			buf->smem.fd, buf->smem.dma_buf->exp_name,
+ 			buf->smem.size);
+ 			msm_cvp_smem_unmap_dma_buf(inst, &buf->smem);
+ 		}
+diff --git a/cvp/msm_cvp_core.h b/cvp/msm_cvp_core.h
+index 50b78a4..91a9596 100644
+--- a/cvp/msm_cvp_core.h
++++ b/cvp/msm_cvp_core.h
+@@ -9,7 +9,6 @@
+ #include <linux/poll.h>
+ #include <linux/types.h>
+ #include <linux/dma-buf.h>
+-#include <linux/msm_ion.h>
+ #include <media/msm_cvp_private.h>
+ #include <media/msm_cvp_utils.h>
+ #include <media/msm_cvp_vidc.h>
+diff --git a/cvp/msm_cvp_debug.c b/cvp/msm_cvp_debug.c
+index 2beee35..0063aba 100644
+--- a/cvp/msm_cvp_debug.c
++++ b/cvp/msm_cvp_debug.c
+@@ -171,14 +171,8 @@ struct dentry *msm_cvp_debugfs_init_drv(void)
+ 	}
+ 
+ #define __debugfs_create(__type, __name, __value) ({                          \
+-	struct dentry *f = debugfs_create_##__type(__name, 0644,	\
+-		dir, __value);                                                \
+-	if (IS_ERR_OR_NULL(f)) {                                              \
+-		dprintk(CVP_ERR, "Failed creating debugfs file '%pd/%s'\n",  \
+-			dir, __name);                                         \
+-		f = NULL;                                                     \
+-	}                                                                     \
+-	f;                                                                    \
++	debugfs_create_##__type(__name, 0644, dir, __value);                  \
++	true;                                                                 \
+ })
+ 
+ 	ok =
+diff --git a/cvp/msm_cvp_debug.h b/cvp/msm_cvp_debug.h
+index 394abaa..df315cb 100644
+--- a/cvp/msm_cvp_debug.h
++++ b/cvp/msm_cvp_debug.h
+@@ -103,28 +103,20 @@ static inline char *get_debug_level_str(int level)
+ static inline void tic(struct msm_cvp_inst *i, enum profiling_points p,
+ 				 char *b)
+ {
+-	struct timeval __ddl_tv;
+-
+ 	if (!i->debug.pdata[p].name[0])
+ 		memcpy(i->debug.pdata[p].name, b, 64);
+ 	if ((msm_cvp_debug & CVP_PROF) &&
+ 		i->debug.pdata[p].sampling) {
+-		do_gettimeofday(&__ddl_tv);
+-		i->debug.pdata[p].start =
+-			(__ddl_tv.tv_sec * 1000) + (__ddl_tv.tv_usec / 1000);
++		i->debug.pdata[p].start = ktime_to_ms(ktime_get());
+ 			i->debug.pdata[p].sampling = false;
+ 	}
+ }
+ 
+ static inline void toc(struct msm_cvp_inst *i, enum profiling_points p)
+ {
+-	struct timeval __ddl_tv;
+-
+ 	if ((msm_cvp_debug & CVP_PROF) &&
+ 		!i->debug.pdata[p].sampling) {
+-		do_gettimeofday(&__ddl_tv);
+-		i->debug.pdata[p].stop = (__ddl_tv.tv_sec * 1000)
+-			+ (__ddl_tv.tv_usec / 1000);
++		i->debug.pdata[p].stop = ktime_to_ms(ktime_get());
+ 		i->debug.pdata[p].cumulative += i->debug.pdata[p].stop -
+ 			i->debug.pdata[p].start;
+ 		i->debug.pdata[p].sampling = true;
+diff --git a/cvp/msm_cvp_dsp.c b/cvp/msm_cvp_dsp.c
+index c57662c..00ca312 100644
+--- a/cvp/msm_cvp_dsp.c
++++ b/cvp/msm_cvp_dsp.c
+@@ -6,7 +6,6 @@
+ #include <linux/rpmsg.h>
+ #include <linux/of_platform.h>
+ #include <linux/of_fdt.h>
+-#include <soc/qcom/secure_buffer.h>
+ #include "cvp_core_hfi.h"
+ #include "msm_cvp_dsp.h"
+ 
+@@ -192,10 +191,13 @@ static int cvp_dsp_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	int destVM[SRC_VM_NUM] = {VMID_HLOS};
+ 	int destVMperm[SRC_VM_NUM] = { PERM_READ | PERM_WRITE | PERM_EXEC };
+ 
+-	if (strcmp(rpdev->dev.parent->of_node->name, "cdsp")) {
++	const char *edge = "";
++
++	of_property_read_string(rpdev->dev.parent->of_node, "label", &edge);
++	if (strcmp(edge, "cdsp")) {
+ 		dprintk(CVP_ERR,
+ 			"%s: Failed to probe rpmsg device.Node name:%s\n",
+-			__func__, rpdev->dev.parent->of_node->name);
++			__func__, edge);
+ 		err = -EINVAL;
+ 		goto bail;
+ 	}
+diff --git a/cvp/msm_cvp_internal.h b/cvp/msm_cvp_internal.h
+index 902133a..6254d26 100644
+--- a/cvp/msm_cvp_internal.h
++++ b/cvp/msm_cvp_internal.h
+@@ -14,8 +14,6 @@
+ #include <linux/completion.h>
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+-#include <linux/msm-bus.h>
+-#include <linux/msm-bus-board.h>
+ #include <linux/kref.h>
+ #include <linux/cdev.h>
+ #include <linux/slab.h>
+diff --git a/cvp/msm_cvp_res_parse.c b/cvp/msm_cvp_res_parse.c
+index 40a8b58..3ceba33 100644
+--- a/cvp/msm_cvp_res_parse.c
++++ b/cvp/msm_cvp_res_parse.c
+@@ -3,7 +3,6 @@
+  * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+  */
+ 
+-#include <asm/dma-iommu.h>
+ #include <linux/iommu.h>
+ #include <linux/of.h>
+ #include <linux/slab.h>
+@@ -11,7 +10,6 @@
+ #include "msm_cvp_debug.h"
+ #include "msm_cvp_resources.h"
+ #include "msm_cvp_res_parse.h"
+-#include "soc/qcom/secure_buffer.h"
+ 
+ enum clock_properties {
+ 	CLOCK_PROP_HAS_SCALING = 1 << 0,
+@@ -445,97 +443,38 @@ err_bus:
+ static int msm_cvp_load_regulator_table(
+ 		struct msm_cvp_platform_resources *res)
+ {
+-	int rc = 0;
+ 	struct platform_device *pdev = res->pdev;
+ 	struct regulator_set *regulators = &res->regulator_set;
+-	struct device_node *domains_parent_node = NULL;
+-	struct property *domains_property = NULL;
+-	int reg_count = 0;
++	struct device_node *np = pdev->dev.of_node;
++	int i, count = of_property_count_strings(np, "power-domain-names");
+ 
+ 	regulators->count = 0;
+ 	regulators->regulator_tbl = NULL;
++	if (count <= 0)
++		return 0;
+ 
+-	domains_parent_node = pdev->dev.of_node;
+-	for_each_property_of_node(domains_parent_node, domains_property) {
+-		const char *search_string = "-supply";
+-		char *supply;
+-		bool matched = false;
+-
+-		/* check if current property is possibly a regulator */
+-		supply = strnstr(domains_property->name, search_string,
+-				strlen(domains_property->name) + 1);
+-		matched = supply && (*(supply + strlen(search_string)) == '\0');
+-		if (!matched)
+-			continue;
+-
+-		reg_count++;
+-	}
+-
+-	regulators->regulator_tbl = devm_kzalloc(&pdev->dev,
+-			sizeof(*regulators->regulator_tbl) *
+-			reg_count, GFP_KERNEL);
++	regulators->regulator_tbl = devm_kcalloc(&pdev->dev, count,
++			sizeof(*regulators->regulator_tbl), GFP_KERNEL);
++	if (!regulators->regulator_tbl)
++		return -ENOMEM;
+ 
+-	if (!regulators->regulator_tbl) {
+-		rc = -ENOMEM;
+-		dprintk(CVP_ERR,
+-			"Failed to alloc memory for regulator table\n");
+-		goto err_reg_tbl_alloc;
+-	}
+-
+-	for_each_property_of_node(domains_parent_node, domains_property) {
+-		const char *search_string = "-supply";
+-		char *supply;
+-		bool matched = false;
+-		struct device_node *regulator_node = NULL;
+-		struct regulator_info *rinfo = NULL;
+-
+-		/* check if current property is possibly a regulator */
+-		supply = strnstr(domains_property->name, search_string,
+-				strlen(domains_property->name) + 1);
+-		matched = supply && (supply[strlen(search_string)] == '\0');
+-		if (!matched)
+-			continue;
++	for (i = 0; i < count; i++) {
++		struct regulator_info *rinfo =
++			&regulators->regulator_tbl[regulators->count];
++		const char *name;
+ 
+-		/* make sure prop isn't being misused */
+-		regulator_node = of_parse_phandle(domains_parent_node,
+-				domains_property->name, 0);
+-		if (IS_ERR(regulator_node)) {
+-			dprintk(CVP_WARN, "%s is not a phandle\n",
+-					domains_property->name);
++		of_property_read_string_index(np, "power-domain-names", i,
++				&name);
++		if (!strcmp(name, "mmcx"))
+ 			continue;
+-		}
++		rinfo->name = devm_kstrdup(&pdev->dev, name, GFP_KERNEL);
++		if (!rinfo->name)
++			return -ENOMEM;
++		rinfo->has_hw_power_collapse = !strcmp(name, "cvp-core");
+ 		regulators->count++;
+-
+-		/* populate regulator info */
+-		rinfo = &regulators->regulator_tbl[regulators->count - 1];
+-		rinfo->name = devm_kzalloc(&pdev->dev,
+-			(supply - domains_property->name) + 1, GFP_KERNEL);
+-		if (!rinfo->name) {
+-			rc = -ENOMEM;
+-			dprintk(CVP_ERR,
+-					"Failed to alloc memory for regulator name\n");
+-			goto err_reg_name_alloc;
+-		}
+-		strlcpy(rinfo->name, domains_property->name,
+-			(supply - domains_property->name) + 1);
+-
+-		rinfo->has_hw_power_collapse = of_property_read_bool(
+-			regulator_node, "qcom,support-hw-trigger");
+-
+-		dprintk(CVP_DBG, "Found regulator %s: h/w collapse = %s\n",
+-				rinfo->name,
+-				rinfo->has_hw_power_collapse ? "yes" : "no");
+ 	}
+ 
+-	if (!regulators->count)
+-		dprintk(CVP_DBG, "No regulators found");
+-
+ 	return 0;
+-
+-err_reg_name_alloc:
+-err_reg_tbl_alloc:
+-	msm_cvp_free_regulator_table(res);
+-	return rc;
+ }
+ 
+ static int msm_cvp_load_clock_table(
+@@ -736,8 +675,10 @@ int cvp_read_platform_resources_from_dt(
+ 	res->register_base = kres ? kres->start : -1;
+ 	res->register_size = kres ? (kres->end + 1 - kres->start) : -1;
+ 
+-	kres = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
+-	res->irq = kres ? kres->start : -1;
++	rc = platform_get_irq(pdev, 0);
++	if (rc < 0)
++		return rc;
++	res->irq = rc;
+ 
+ 	rc = msm_cvp_load_subcache_info(res);
+ 	if (rc)
+@@ -809,7 +750,7 @@ static int msm_cvp_setup_context_bank(struct msm_cvp_platform_resources *res,
+ 		struct context_bank_info *cb, struct device *dev)
+ {
+ 	int rc = 0;
+-	struct bus_type *bus;
++	const struct bus_type *bus;
+ 
+ 	if (!dev || !cb || !res) {
+ 		dprintk(CVP_ERR,
+diff --git a/cvp/msm_cvp_resources.h b/cvp/msm_cvp_resources.h
+index 62be247..dd8be7a 100644
+--- a/cvp/msm_cvp_resources.h
++++ b/cvp/msm_cvp_resources.h
+@@ -7,6 +7,7 @@
+ #define __MSM_CVP_RESOURCES_H__
+ 
+ #include <linux/devfreq.h>
++#include <linux/interconnect.h>
+ #include <linux/platform_device.h>
+ #include "msm_cvp_core.h"
+ #include <linux/soc/qcom/llcc-qcom.h>
+@@ -42,7 +43,7 @@ struct context_bank_info {
+ };
+ 
+ struct regulator_info {
+-	struct regulator *regulator;
++	struct device *regulator;
+ 	bool has_hw_power_collapse;
+ 	char *name;
+ };
+@@ -74,7 +75,7 @@ struct bus_info {
+ 	struct device *dev;
+ 	struct devfreq_dev_profile devfreq_prof;
+ 	struct devfreq *devfreq;
+-	struct msm_bus_client_handle *client;
++	struct icc_path *client;
+ 	bool is_prfm_gov_used;
+ };
+ 
+@@ -142,6 +143,7 @@ struct msm_cvp_platform_resources {
+ 	uint32_t max_load;
+ 	struct platform_device *pdev;
+ 	struct regulator_set regulator_set;
++	struct device *rail;
+ 	struct clock_set clock_set;
+ 	struct bus_set bus_set;
+ 	struct reset_set reset_set;
+diff --git a/cvp/msm_smem.c b/cvp/msm_smem.c
+index a0a8496..807662f 100644
+--- a/cvp/msm_smem.c
++++ b/cvp/msm_smem.c
+@@ -3,13 +3,9 @@
+  * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+  */
+ 
+-#include <asm/dma-iommu.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-direction.h>
+ #include <linux/iommu.h>
+-#include <linux/msm_dma_iommu_mapping.h>
+-#include <linux/msm_ion.h>
+-#include <linux/ion_kernel.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
+ #include "msm_cvp_core.h"
+@@ -68,19 +64,7 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
+ 		 * Get the scatterlist for the given attachment
+ 		 * Mapping of sg is taken care by map attachment
+ 		 */
+-		attach->dma_map_attrs = DMA_ATTR_DELAYED_UNMAP;
+-		/*
+-		 * We do not need dma_map function to perform cache operations
+-		 * on the whole buffer size and hence pass skip sync flag.
+-		 * We do the required cache operations separately for the
+-		 * required buffer size
+-		 */
+-		attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
+-		if (res->sys_cache_present)
+-			attach->dma_map_attrs |=
+-				DMA_ATTR_IOMMU_USE_UPSTREAM_HINT;
+-
+-		table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
++		table = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+ 		if (IS_ERR_OR_NULL(table)) {
+ 			rc = PTR_ERR(table) ?: -ENOMEM;
+ 			dprintk(CVP_ERR, "Failed to map table\n");
+@@ -115,7 +99,7 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
+ 
+ 	return 0;
+ mem_map_sg_failed:
+-	dma_buf_unmap_attachment(attach, table, DMA_BIDIRECTIONAL);
++	dma_buf_unmap_attachment_unlocked(attach, table, DMA_BIDIRECTIONAL);
+ mem_map_table_failed:
+ 	dma_buf_detach(dbuf, attach);
+ mem_buf_size_mismatch:
+@@ -142,7 +126,7 @@ static int msm_dma_put_device_address(u32 flags,
+ 	}
+ 
+ 	trace_msm_cvp_smem_buffer_iommu_op_start("UNMAP", 0, 0, 0, 0, 0);
+-	dma_buf_unmap_attachment(mapping_info->attach,
++	dma_buf_unmap_attachment_unlocked(mapping_info->attach,
+ 		mapping_info->table, DMA_BIDIRECTIONAL);
+ 	dma_buf_detach(mapping_info->buf, mapping_info->attach);
+ 	trace_msm_cvp_smem_buffer_iommu_op_end("UNMAP", 0, 0, 0, 0, 0);
+@@ -383,7 +367,7 @@ static int alloc_dma_mem(size_t size, u32 align, u32 flags, int map_kernel,
+ 
+ 	if (map_kernel) {
+ 		dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
+-		mem->kvaddr = dma_buf_vmap(dbuf);
++		mem->kvaddr = cvp_vmap(dbuf);
+ 		if (!mem->kvaddr) {
+ 			dprintk(CVP_ERR,
+ 				"Failed to map shared mem in kernel\n");
+@@ -420,7 +404,7 @@ static int free_dma_mem(struct msm_cvp_smem *mem)
+ 	}
+ 
+ 	if (mem->kvaddr) {
+-		dma_buf_vunmap(mem->dma_buf, mem->kvaddr);
++		cvp_vunmap(mem->dma_buf, mem->kvaddr);
+ 		mem->kvaddr = NULL;
+ 		dma_buf_end_cpu_access(mem->dma_buf, DMA_BIDIRECTIONAL);
+ 	}
+diff --git a/cvp/msm_v4l2_cvp.c b/cvp/msm_v4l2_cvp.c
+index 99863a7..efce5c4 100644
+--- a/cvp/msm_v4l2_cvp.c
++++ b/cvp/msm_v4l2_cvp.c
+@@ -60,9 +60,9 @@ static int cvp_close(struct inode *inode, struct file *filp)
+ 	return rc;
+ }
+ 
+-static unsigned int cvp_poll(struct file *filp, struct poll_table_struct *p)
++static __poll_t cvp_poll(struct file *filp, struct poll_table_struct *p)
+ {
+-	int rc = 0;
++	__poll_t rc = 0;
+ 	struct msm_cvp_inst *inst = filp->private_data;
+ 	unsigned long flags = 0;
+ 
+@@ -70,7 +70,7 @@ static unsigned int cvp_poll(struct file *filp, struct poll_table_struct *p)
+ 
+ 	spin_lock_irqsave(&inst->event_handler.lock, flags);
+ 	if (inst->event_handler.event == CVP_SSR_EVENT)
+-		rc |= POLLPRI;
++		rc |= EPOLLPRI;
+ 	spin_unlock_irqrestore(&inst->event_handler.lock, flags);
+ 
+ 	return rc;
+@@ -323,7 +323,7 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
+ 		goto err_alloc_chrdev;
+ 	}
+ 
+-	core->class = class_create(THIS_MODULE, CLASS_NAME);
++	core->class = class_create(CLASS_NAME);
+ 	if (IS_ERR(core->class)) {
+ 		rc = PTR_ERR(core->class);
+ 		dprintk(CVP_ERR, "class_create failed: %d\n",
+@@ -469,14 +469,13 @@ static int msm_cvp_probe(struct platform_device *pdev)
+ 	return -EINVAL;
+ }
+ 
+-static int msm_cvp_remove(struct platform_device *pdev)
++static void msm_cvp_remove(struct platform_device *pdev)
+ {
+-	int rc = 0;
+ 	struct msm_cvp_core *core;
+ 
+ 	if (!pdev) {
+ 		dprintk(CVP_ERR, "%s invalid input %pK", __func__, pdev);
+-		return -EINVAL;
++		return;
+ 	}
+ 
+ 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,msm-cvp")) {
+@@ -486,7 +485,7 @@ static int msm_cvp_remove(struct platform_device *pdev)
+ 	}
+ 	if (!core) {
+ 		dprintk(CVP_ERR, "%s invalid core", __func__);
+-		return -EINVAL;
++		return;
+ 	}
+ 
+ 	cvp_hfi_deinitialize(core->hfi_type, core->device);
+@@ -498,7 +497,6 @@ static int msm_cvp_remove(struct platform_device *pdev)
+ 	mutex_destroy(&core->lock);
+ 	mutex_destroy(&core->power_lock);
+ 	kfree(core);
+-	return rc;
+ }
+ 
+ static int msm_cvp_pm_suspend(struct device *dev)
+diff --git a/include/cvp_compat.h b/include/cvp_compat.h
+new file mode 100644
+index 0000000..efb4ade
+--- /dev/null
++++ b/include/cvp_compat.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _CVP_COMPAT_H
++#define _CVP_COMPAT_H
++
++#include <linux/types.h>
++#include <linux/compat.h>
++#include <linux/of.h>
++#include <linux/vmalloc.h>
++#include <linux/string.h>
++#include <linux/err.h>
++#include <linux/dma-buf.h>
++#include <linux/iosys-map.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++
++#define strlcpy(dst, src, n)	strscpy(dst, src, n)
++
++#define SMEM_IMAGE_VERSION_TABLE	469
++
++#define ION_BIT(nr)		(1U << (nr))
++#define ION_HEAP(bit)		ION_BIT(bit)
++#define ION_FLAG_CACHED		1
++#define ION_FLAG_CP_PIXEL	ION_BIT(19)
++#define ION_FLAG_CP_NON_PIXEL	ION_BIT(20)
++#define ION_FLAG_SECURE		ION_BIT(31)
++#define ION_SECURE_HEAP_ID	9
++#define ION_ADSP_HEAP_ID	22
++#define ION_SYSTEM_HEAP_ID	25
++
++struct dma_buf *ion_alloc(size_t len, unsigned int heap_id_mask, unsigned int flags);
++int ion_buf_get_flags(struct dma_buf *dmabuf, unsigned long *flags);
++#define dma_buf_get_flags(b, f)	ion_buf_get_flags(b, f)
++int of_fdt_get_ddrtype(void);
++
++#define VMID_HLOS		QCOM_SCM_VMID_HLOS
++#define PERM_READ		QCOM_SCM_PERM_READ
++#define PERM_WRITE		QCOM_SCM_PERM_WRITE
++#define PERM_EXEC		QCOM_SCM_PERM_EXEC
++
++static inline int hyp_assign_phys(phys_addr_t addr, u64 size, int *src, int nsrc,
++				  int *dst, int *perm, int ndst)
++{
++	struct qcom_scm_vmperm vm[2];
++	u64 from = 0;
++	int i;
++
++	if (ndst > ARRAY_SIZE(vm))
++		return -EINVAL;
++	for (i = 0; i < nsrc; i++)
++		from |= BIT_ULL(src[i]);
++	for (i = 0; i < ndst; i++) {
++		vm[i].vmid = dst[i];
++		vm[i].perm = perm[i];
++	}
++	return qcom_scm_assign_mem(addr, size, &from, vm, ndst);
++}
++
++static inline void *cvp_vmap(struct dma_buf *buf)
++{
++	struct iosys_map map;
++
++	return dma_buf_vmap_unlocked(buf, &map) ? NULL : map.vaddr;
++}
++
++static inline void cvp_vunmap(struct dma_buf *buf, void *vaddr)
++{
++	struct iosys_map map = IOSYS_MAP_INIT_VADDR(vaddr);
++
++	dma_buf_vunmap_unlocked(buf, &map);
++}
++#endif
+diff --git a/include/trace/events/msm_cvp_events.h b/include/trace/events/msm_cvp_events.h
+index 8550c7d..89a292e 100644
+--- a/include/trace/events/msm_cvp_events.h
++++ b/include/trace/events/msm_cvp_events.h
+@@ -7,7 +7,7 @@
+ #define TRACE_SYSTEM msm_cvp_events
+ 
+ #if !defined(_TRACE_MSM_CVP_H_) || defined(TRACE_HEADER_MULTI_READ)
+-#define _TRACE_MSM_CVP_H
++#define _TRACE_MSM_CVP_H_
+ #include <linux/types.h>
+ #include <linux/tracepoint.h>
+ 
+diff --git a/synx/Makefile b/synx/Makefile
+index 2767c1f..2c58462 100644
+--- a/synx/Makefile
++++ b/synx/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+-obj-$(CONFIG_MSM_GLOBAL_SYNX) += synx.o synx_util.o synx_debugfs.o
++obj-y += synx.o synx_util.o synx_debugfs.o
+diff --git a/synx/synx.c b/synx/synx.c
+index 58592ca..2abfb52 100644
+--- a/synx/synx.c
++++ b/synx/synx.c
+@@ -281,15 +281,7 @@ int synx_signal_core(struct synx_table_row *row, u32 status)
+ 	if (status == SYNX_STATE_SIGNALED_ERROR)
+ 		dma_fence_set_error(row->fence, -EINVAL);
+ 
+-	rc = dma_fence_signal(row->fence);
+-	if (rc < 0) {
+-		pr_err("unable to signal synx at %d, err: %d\n",
+-			row->index, rc);
+-		if (status != SYNX_STATE_SIGNALED_ERROR) {
+-			dma_fence_set_error(row->fence, -EINVAL);
+-			status = SYNX_STATE_SIGNALED_ERROR;
+-		}
+-	}
++	dma_fence_signal(row->fence);
+ 
+ 	synx_callback_dispatch(row);
+ 
+@@ -1405,7 +1397,7 @@ static ssize_t synx_read(struct file *filep,
+ 	return rc;
+ }
+ 
+-static unsigned int synx_poll(struct file *filep,
++static __poll_t synx_poll(struct file *filep,
+ 	struct poll_table_struct *poll_table)
+ {
+ 	int rc = 0;
+@@ -1419,7 +1411,7 @@ static unsigned int synx_poll(struct file *filep,
+ 	mutex_lock(&client->eventq_lock);
+ 	/* if list has pending cb events, notify */
+ 	if (!list_empty(&client->eventq))
+-		rc = POLLPRI;
++		rc = EPOLLPRI;
+ 	mutex_unlock(&client->eventq_lock);
+ 
+ 	pr_debug("Exit %s\n", __func__);
+@@ -1712,7 +1704,7 @@ static int __init synx_init(void)
+ 		goto reg_fail;
+ 	}
+ 
+-	synx_dev->class = class_create(THIS_MODULE, SYNX_DEVICE_NAME);
++	synx_dev->class = class_create(SYNX_DEVICE_NAME);
+ 	device_create(synx_dev->class, NULL, synx_dev->dev,
+ 		NULL, SYNX_DEVICE_NAME);
+ 
+diff --git a/synx/synx_util.c b/synx/synx_util.c
+index 05ae235..cf508cd 100644
+--- a/synx/synx_util.c
++++ b/synx/synx_util.c
+@@ -90,7 +90,7 @@ int synx_init_group_object(struct synx_table_row *table,
+ 	struct synx_obj_node *obj_node;
+ 
+ 	array = dma_fence_array_create(num_objs,
+-				fences, synx_dev->dma_context, 1, false);
++				fences, synx_dev->dma_context, 1);
+ 	if (!array)
+ 		return -EINVAL;
+ 
+@@ -164,7 +164,7 @@ int synx_activate(struct synx_table_row *row)
+ 		return -EINVAL;
+ 
+ 	/* move synx to ACTIVE state and register cb */
+-	dma_fence_enable_sw_signaling(row->fence);
++	dma_fence_enable_signaling(row->fence);
+ 
+ 	return 0;
+ }
+@@ -828,11 +828,9 @@ struct bind_operations *synx_get_bind_ops(u32 type)
+ 
+ void generate_timestamp(char *timestamp, size_t size)
+ {
+-	struct timeval tv;
+ 	struct tm tm;
+ 
+-	do_gettimeofday(&tv);
+-	time_to_tm(tv.tv_sec, 0, &tm);
++	time64_to_tm(ktime_get_real_seconds(), 0, &tm);
+ 	snprintf(timestamp, size, "%02d-%02d %02d:%02d:%02d",
+ 		tm.tm_mon + 1, tm.tm_mday, tm.tm_hour,
+ 		tm.tm_min, tm.tm_sec);

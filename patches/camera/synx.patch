@@ -1,0 +1,12 @@
+diff --git a/drivers/cam_sync/Makefile b/drivers/cam_sync/Makefile
+--- a/drivers/cam_sync/Makefile
++++ b/drivers/cam_sync/Makefile
+@@ -2,7 +2,7 @@
+ 
+ ccflags-y += -I$(srctree)/techpack/camera/include/uapi
+ ccflags-y += -I$(srctree)/techpack/camera/drivers/cam_utils
+-ccflags-$(CONFIG_MSM_GLOBAL_SYNX) += -I$(srctree)/drivers/media/platform/msm/synx
++ccflags-y += -DCONFIG_MSM_GLOBAL_SYNX=1 -I$(srctree)/techpack/cvp/synx -I$(srctree)/techpack/cvp/include/uapi -I$(srctree)/techpack/cvp/include
+ ccflags-y += -I$(src)
+ 
+ obj-$(CONFIG_SPECTRA_CAMERA) += cam_sync.o cam_sync_util.o

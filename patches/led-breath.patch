@@ -1,0 +1,99 @@
+diff --git a/drivers/leds/rgb/leds-qcom-lpg.c b/drivers/leds/rgb/leds-qcom-lpg.c
+index d7d6518..1845731 100644
+--- a/drivers/leds/rgb/leds-qcom-lpg.c
++++ b/drivers/leds/rgb/leds-qcom-lpg.c
+@@ -16,6 +16,8 @@
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/qcom-pbs.h>
+ 
++#include "../leds.h"
++
+ #define LPG_SUBTYPE_REG		0x05
+ #define  LPG_SUBTYPE_LPG	0x2
+ #define  LPG_SUBTYPE_PWM	0xb
+@@ -1205,6 +1207,76 @@ static int lpg_pattern_mc_clear(struct led_classdev *cdev)
+ 	return lpg_pattern_clear(led);
+ }
+ 
++#define LPG_BREATH_STEPS	21
++#define LPG_BREATH_STEP_MS	100
++
++static ssize_t breath_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct led_classdev *cdev = dev_get_drvdata(dev);
++	struct lpg_led *led = container_of(cdev, struct lpg_led, cdev);
++	struct lpg_channel *chan = led->channels[0];
++
++	return sysfs_emit(buf, "%d\n", chan->pattern_lo_idx != chan->pattern_hi_idx);
++}
++
++static ssize_t breath_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct led_classdev *cdev = dev_get_drvdata(dev);
++	struct lpg_led *led = container_of(cdev, struct lpg_led, cdev);
++	struct lpg_channel *chan = led->channels[0];
++	struct led_pattern *pattern;
++	unsigned int level;
++	bool breath;
++	int ret;
++	int i;
++
++	ret = kstrtobool(buf, &breath);
++	if (ret)
++		return ret;
++
++	mutex_lock(&cdev->led_access);
++	if (breath == (chan->pattern_lo_idx != chan->pattern_hi_idx))
++		goto out;
++
++	if (!breath) {
++		ret = lpg_pattern_single_clear(cdev);
++		if (!ret)
++			led_set_brightness(cdev, LED_OFF);
++		goto out;
++	}
++
++	pattern = kcalloc(LPG_BREATH_STEPS * 2, sizeof(*pattern), GFP_KERNEL);
++	if (!pattern) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	for (i = 0; i < LPG_BREATH_STEPS; i++) {
++		level = min(i, LPG_BREATH_STEPS - 1 - i);
++		pattern[i * 2].brightness = cdev->max_brightness * level / (LPG_BREATH_STEPS / 2);
++		pattern[i * 2].delta_t = LPG_BREATH_STEP_MS;
++		pattern[i * 2 + 1].brightness = pattern[i * 2].brightness;
++	}
++	pattern[0].delta_t = 2 * LPG_BREATH_STEP_MS;
++	pattern[(LPG_BREATH_STEPS / 2) * 2].delta_t = 2 * LPG_BREATH_STEP_MS;
++
++	led_stop_software_blink(cdev);
++	ret = lpg_pattern_single_set(cdev, pattern, LPG_BREATH_STEPS * 2, -1);
++	kfree(pattern);
++out:
++	mutex_unlock(&cdev->led_access);
++	return ret < 0 ? ret : count;
++}
++static DEVICE_ATTR_RW(breath);
++
++static struct attribute *lpg_breath_attrs[] = {
++	&dev_attr_breath.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(lpg_breath);
++
+ static inline struct lpg *lpg_pwm_from_chip(struct pwm_chip *chip)
+ {
+ 	return pwmchip_get_drvdata(chip);
+@@ -1438,6 +1510,8 @@ static int lpg_add_led(struct lpg *lpg, struct device_node *np)
+ 		if (lpg->lut_base || lpg->lpg_chan_sdam) {
+ 			cdev->pattern_set = lpg_pattern_single_set;
+ 			cdev->pattern_clear = lpg_pattern_single_clear;
++			if (lpg->lut_base)
++				cdev->groups = lpg_breath_groups;
+ 		}
+ 	}
+ 

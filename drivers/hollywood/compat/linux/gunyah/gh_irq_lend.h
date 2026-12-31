@@ -1,0 +1,3 @@
+#ifndef _HW_LINUX_GUNYAH_GH_IRQ_LEND_H
+#define _HW_LINUX_GUNYAH_GH_IRQ_LEND_H
+#endif

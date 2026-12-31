@@ -1,0 +1,3 @@
+#ifndef _HW_SOC_QCOM_BOOT_STATS_H
+#define _HW_SOC_QCOM_BOOT_STATS_H
+#endif

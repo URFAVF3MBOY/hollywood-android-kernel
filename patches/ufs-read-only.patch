@@ -1,11 +1,22 @@
 diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
-index 0cb82ad..957e026 100644
+index 0cb82ad..3cbd622 100644
 --- a/drivers/ufs/core/ufshcd.c
 +++ b/drivers/ufs/core/ufshcd.c
-@@ -3134,6 +3134,29 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
+@@ -3134,6 +3134,43 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
   *
   * Return: 0 for success, non-zero in case of failure.
   */
++static bool ufshcd_rpmb_read(struct scsi_cmnd *cmd)
++{
++	__be16 type = 0;
++
++	if (cmd->cmnd[1] != 0xec || scsi_bufflen(cmd) != 512 ||
++	    sg_pcopy_to_buffer(scsi_sglist(cmd), scsi_sg_count(cmd), &type,
++			       sizeof(type), 510) != sizeof(type))
++		return false;
++	return type == cpu_to_be16(2) || type == cpu_to_be16(4);
++}
++
 +static bool ufshcd_cmd_allowed(struct scsi_cmnd *cmd)
 +{
 +	switch (cmd->cmnd[0]) {
@@ -23,7 +34,10 @@ index 0cb82ad..957e026 100644
 +	case SERVICE_ACTION_IN_16:
 +	case REPORT_LUNS:
 +	case MAINTENANCE_IN:
++	case SECURITY_PROTOCOL_IN:
 +		return true;
++	case SECURITY_PROTOCOL_OUT:
++		return ufshcd_rpmb_read(cmd);
 +	default:
 +		return false;
 +	}
@@ -32,7 +46,7 @@ index 0cb82ad..957e026 100644
  static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
  					       struct scsi_cmnd *cmd)
  {
-@@ -3142,6 +3165,14 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
+@@ -3142,6 +3179,14 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
  	int err = 0;
  	struct ufs_hw_queue *hwq = NULL;
  
@@ -47,7 +61,7 @@ index 0cb82ad..957e026 100644
  	switch (hba->ufshcd_state) {
  	case UFSHCD_STATE_OPERATIONAL:
  		break;
-@@ -3535,6 +3566,10 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
+@@ -3535,6 +3580,10 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
  
  	BUG_ON(!hba);
  
@@ -58,7 +72,7 @@ index 0cb82ad..957e026 100644
  	ufshcd_dev_man_lock(hba);
  
  	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
-@@ -3610,6 +3645,9 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
+@@ -3610,6 +3659,9 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
  		return -EINVAL;
  	}
  
@@ -68,7 +82,7 @@ index 0cb82ad..957e026 100644
  	ufshcd_dev_man_lock(hba);
  
  	ufshcd_init_query(hba, &request, &response, opcode, idn, index,
-@@ -3711,6 +3749,9 @@ int ufshcd_query_attr_qword(struct ufs_hba *hba, enum query_opcode opcode,
+@@ -3711,6 +3763,9 @@ int ufshcd_query_attr_qword(struct ufs_hba *hba, enum query_opcode opcode,
  		return -EINVAL;
  	}
  
@@ -78,7 +92,7 @@ index 0cb82ad..957e026 100644
  	ufshcd_dev_man_lock(hba);
  
  	ufshcd_init_query(hba, &request, &response, opcode, idn, index, sel);
-@@ -3766,6 +3807,9 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
+@@ -3766,6 +3821,9 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
  		return -EINVAL;
  	}
  
@@ -88,7 +102,7 @@ index 0cb82ad..957e026 100644
  	if (*buf_len < QUERY_DESC_MIN_SIZE || *buf_len > QUERY_DESC_MAX_SIZE) {
  		dev_err(hba->dev, "%s: descriptor buffer size (%d) is out of range\n",
  				__func__, *buf_len);
-@@ -7818,6 +7862,8 @@ int ufshcd_exec_raw_upiu_cmd(struct ufs_hba *hba,
+@@ -7818,6 +7876,8 @@ int ufshcd_exec_raw_upiu_cmd(struct ufs_hba *hba,
  	enum utp_ocs ocs_value;
  	u8 tm_f = req_upiu->header.tm_function;
  
@@ -97,7 +111,7 @@ index 0cb82ad..957e026 100644
  	switch (msgcode) {
  	case UPIU_TRANSACTION_NOP_OUT:
  		cmd_type = DEV_CMD_TYPE_NOP;
-@@ -7888,6 +7934,8 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
+@@ -7888,6 +7948,8 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
  	u16 ehs_len;
  	int ehs = (hba->capabilities & MASK_EHSLUTRD_SUPPORTED) ? 2 : 0;
  
@@ -106,3 +120,91 @@ index 0cb82ad..957e026 100644
  	ufshcd_dev_man_lock(hba);
  
  	cmd = ufshcd_get_dev_mgmt_cmd(hba);
+@@ -9690,7 +9752,87 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
+ 	.ondemand_data.downdifferential	= 5,
+ };
+ 
++#define UFS_IOCTL_QUERY 0x5388
++
++struct ufs_ioctl_query_data {
++	__u32 opcode;
++	__u8 idn;
++	__u16 buf_size;
++	__u8 buffer[];
++};
++
++static int ufshcd_query_ioctl(struct ufs_hba *hba, u8 lun, void __user *arg)
++{
++	struct ufs_ioctl_query_data q;
++	u8 *desc = NULL;
++	void *data;
++	int len = 0, err;
++	bool flag;
++	u32 attr;
++	u8 index = 0;
++
++	if (copy_from_user(&q, arg, sizeof(q)))
++		return -EFAULT;
++
++	switch (q.opcode) {
++	case UPIU_QUERY_OPCODE_READ_DESC:
++		if (q.idn == QUERY_DESC_IDN_UNIT)
++			index = lun;
++		len = min_t(int, QUERY_DESC_MAX_SIZE, q.buf_size);
++		desc = kzalloc(QUERY_DESC_MAX_SIZE, GFP_KERNEL);
++		if (!desc)
++			return -ENOMEM;
++		err = ufshcd_query_descriptor_retry(hba, q.opcode, q.idn, index, 0, desc, &len);
++		len = min_t(int, len, q.buf_size);
++		data = desc;
++		break;
++	case UPIU_QUERY_OPCODE_READ_ATTR:
++		if (q.idn == QUERY_ATTR_IDN_DYN_CAP_NEEDED ||
++		    q.idn == QUERY_ATTR_IDN_CORR_PRG_BLK_NUM)
++			index = lun;
++		err = ufshcd_query_attr(hba, q.opcode, q.idn, index, 0, &attr);
++		len = sizeof(attr);
++		data = &attr;
++		break;
++	case UPIU_QUERY_OPCODE_READ_FLAG:
++		err = ufshcd_query_flag_retry(hba, q.opcode, q.idn, 0, &flag);
++		len = 1;
++		data = &flag;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (!err) {
++		q.buf_size = len;
++		if (copy_to_user(arg, &q, sizeof(q)) ||
++		    copy_to_user(arg + sizeof(q), data, len))
++			err = -EFAULT;
++	}
++	kfree(desc);
++	return err;
++}
++
++static int ufshcd_ioctl(struct scsi_device *sdev, unsigned int cmd, void __user *arg)
++{
++	struct ufs_hba *hba = shost_priv(sdev->host);
++	int err;
++
++	if (cmd != UFS_IOCTL_QUERY)
++		return -ENOIOCTLCMD;
++	if (!arg)
++		return -EINVAL;
++	ufshcd_rpm_get_sync(hba);
++	err = ufshcd_query_ioctl(hba, ufshcd_scsi_to_upiu_lun(sdev->lun), arg);
++	ufshcd_rpm_put_sync(hba);
++	return err;
++}
++
+ static const struct scsi_host_template ufshcd_driver_template = {
++	.ioctl			= ufshcd_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl		= ufshcd_ioctl,
++#endif
+ 	.module			= THIS_MODULE,
+ 	.name			= UFSHCD,
+ 	.proc_name		= UFSHCD,

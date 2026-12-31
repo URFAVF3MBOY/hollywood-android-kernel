@@ -1,4 +1,4 @@
-tmpfs /data tmpfs nosuid,nodev,mode=0771,uid=1000,gid=1000,size=2g latemount
+/dev/block/zram1 /data f2fs noatime,nosuid,nodev,discard,inline_xattr,inline_data latemount,wait,formattable,quota
 /dev/block/bootdevice/by-name/persist /persist ext4 ro,noload,noexec,nosuid,nodev wait
 /dev/block/bootdevice/by-name/spunvm /mnt/vendor/spunvm vfat ro,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337,context=u:object_r:spunvm_file:s0 wait
 /dev/block/bootdevice/by-name/modem /vendor/firmware_mnt vfat ro,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337,context=u:object_r:firmware_file:s0 wait,slotselect

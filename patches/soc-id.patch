@@ -1,0 +1,49 @@
+diff --git a/drivers/soc/qcom/socinfo.c b/drivers/soc/qcom/socinfo.c
+index 1836e22..b8f8a52 100644
+--- a/drivers/soc/qcom/socinfo.c
++++ b/drivers/soc/qcom/socinfo.c
+@@ -892,6 +892,36 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
+ static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
+ #endif /* CONFIG_DEBUG_FS */
+ 
++#define SOCINFO_ATTR(_name, _field) \
++static ssize_t _name##_show(struct device *dev, struct device_attribute *attr, char *buf) \
++{ \
++	size_t size; \
++	struct socinfo *info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size); \
++ \
++	if (IS_ERR(info) || offsetofend(struct socinfo, _field) > size) \
++		return -ENODEV; \
++	return sysfs_emit(buf, "%u\n", le32_to_cpu(info->_field)); \
++} \
++static DEVICE_ATTR_RO(_name)
++
++SOCINFO_ATTR(platform_subtype_id, hw_plat_subtype);
++SOCINFO_ATTR(platform_version, plat_ver);
++SOCINFO_ATTR(accessory_chip, accessory_chip);
++SOCINFO_ATTR(raw_id, raw_id);
++SOCINFO_ATTR(raw_version, raw_ver);
++
++static struct attribute *socinfo_attrs[] = {
++	&dev_attr_platform_subtype_id.attr,
++	&dev_attr_platform_version.attr,
++	&dev_attr_accessory_chip.attr,
++	&dev_attr_raw_id.attr,
++	&dev_attr_raw_version.attr,
++	NULL
++};
++static const struct attribute_group socinfo_group = {
++	.attrs = socinfo_attrs,
++};
++
+ static int qcom_socinfo_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_socinfo *qs;
+@@ -928,6 +958,7 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
+ 			return -ENOMEM;
+ 	}
+ 
++	qs->attr.custom_attr_group = &socinfo_group;
+ 	qs->soc_dev = soc_device_register(&qs->attr);
+ 	if (IS_ERR(qs->soc_dev))
+ 		return PTR_ERR(qs->soc_dev);

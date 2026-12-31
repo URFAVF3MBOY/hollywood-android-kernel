@@ -1,0 +1,3 @@
+#ifndef _HW_LINUX_SOC_QCOM_MSM_HW_FENCE_H
+#define _HW_LINUX_SOC_QCOM_MSM_HW_FENCE_H
+#endif

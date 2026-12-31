@@ -53,10 +53,12 @@ static const struct thermal_cooling_device_ops hw_cooling_ops = {
 
 static int __init hw_cooling_init(void)
 {
+	struct device_node *np __free(device_node) =
+		of_find_compatible_node(NULL, NULL, "pwm-tach-fan");
 	struct thermal_cooling_device *cdev;
 	int i;
 
-	if (!of_machine_is_compatible("oculus,hollywood"))
+	if (!np)
 		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(devs); i++) {
