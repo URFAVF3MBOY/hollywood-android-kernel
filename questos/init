@@ -1,0 +1,43 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mkdir -p /proc /sys /dev /dbg
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /dev
+mdev -s
+for d in /dev/sd*; do
+  case $d in
+    /dev/sda|/dev/sda6) ;;
+    *) blockdev --setro $d ;;
+  esac
+done
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t configfs configfs /sys/kernel/config
+mount -t pstore pstore /sys/fs/pstore
+mount -t tmpfs tmpfs /dbg
+mkdir -p /dbg/bin
+cp /bin/busybox /dbg/bin/busybox
+/dbg/bin/busybox --install -s /dbg/bin
+cp /dbg.sh /fstab.stage2 /dbg/
+echo "hollywood: up on $(uname -r)" > /dev/kmsg
+
+PATH=/dbg/bin /dbg/bin/unshare -m /dbg/bin/sh /dbg/dbg.sh < /dev/null > /dev/null 2>&1 &
+sleep 3
+[ -e /dbg/ready ] || reboot -f
+n=0
+while [ ! -e /dbg/go ]; do
+  sleep 0.1
+  n=$((n + 1))
+  [ $n -gt 6000 ] && reboot -f
+done
+
+umount -l /dbg
+umount -l /sys/fs/pstore
+umount -l /sys/kernel/config
+umount -l /dev/pts
+umount -l /dev
+umount -l /sys
+umount -l /proc
+exec /init.android

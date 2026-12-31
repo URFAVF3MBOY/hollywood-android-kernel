@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+import struct
+import sys
+
+
+def overlays(img):
+    magic, _total, _hsz, esz, cnt, eoff = struct.unpack_from(">6I", img, 0)
+    if magic != 0xD7B7AB1E:
+        sys.exit("not an Android dtbo image")
+    for i in range(cnt):
+        size, off = struct.unpack_from(">2I", img, eoff + i * esz)
+        yield img[off:off + size]
+
+
+def fixups(fdt):
+    if fdt[:4] != b"\xd0\x0d\xfe\xed":
+        sys.exit("overlay is not a flattened device tree")
+    off_struct, off_strings = struct.unpack_from(">II", fdt, 8)
+    p, path, names = off_struct, [], set()
+    while True:
+        (tok,) = struct.unpack_from(">I", fdt, p)
+        p += 4
+        if tok == 1:
+            e = fdt.index(b"\0", p)
+            path.append(fdt[p:e].decode())
+            p = (e + 4) & ~3
+        elif tok == 2:
+            path.pop()
+        elif tok == 3:
+            ln, no = struct.unpack_from(">II", fdt, p)
+            p = (p + 8 + ln + 3) & ~3
+            if path == ["", "__fixups__"]:
+                e = fdt.index(b"\0", off_strings + no)
+                names.add(fdt[off_strings + no:e].decode())
+        elif tok == 9:
+            return names
+
+
+def main():
+    names = set()
+    for ov in overlays(open(sys.argv[1], "rb").read()):
+        names |= fixups(ov)
+    names = sorted(names)
+    out = ["// SPDX-License-Identifier: GPL-2.0-only",
+           "", "/ {", "\thollywood-dtbo-sink {"]
+    out += ["\t\thollywood,refs = <%s>;" % " ".join("&dtbo_%s" % n for n in names), ""]
+    for n in names:
+        out += ["\t\tdtbo_%s: %s {" % (n, n), "\t\t};"]
+    out += ["\t};", "", "\t__symbols__ {"]
+    out += ['\t\t%s = "/hollywood-dtbo-sink/%s";' % (n, n) for n in names]
+    out += ["\t};", "};", ""]
+    sys.stdout.write("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()

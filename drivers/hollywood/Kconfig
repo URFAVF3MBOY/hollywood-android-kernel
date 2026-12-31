@@ -1,0 +1,3 @@
+config HOLLYWOOD
+	bool "Quest 2 drivers"
+	depends on THERMAL_OF && PWM && HWMON && POWER_SUPPLY
